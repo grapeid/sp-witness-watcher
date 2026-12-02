@@ -57,6 +57,12 @@ func (s *Server) Router() chi.Router {
 		r.Get("/kel/{aid}", s.handleWitnessKel)
 		r.Get("/kel/{aid}/tip", s.handleWitnessKelTip)
 		r.Get("/kel/{aid}/event/{sn}", s.handleWitnessKelEvent)
+		// The witness's signed answers about itself, which an Identity Agent
+		// asks for before it believes anything this witness serves: how far it
+		// holds a log (the KERI key state notice), and where it is reached.
+		r.Get("/ksn/{aid}", s.handleWitnessKeyState)
+		r.Options("/ksn/{aid}", handleKeyStatePreflight)
+		r.Get("/loc/{key}", s.handleWitnessLocation)
 	}
 	if roles.Witness {
 		r.Route("/witness", witnessRoutes)
@@ -87,12 +93,19 @@ func (s *Server) Router() chi.Router {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	// The answer names this caller, so no cache may give it to another.
+	w.Header().Set("Cache-Control", "no-store")
 	jsonOK(w, map[string]interface{}{
 		"status": "active", "service": "sp-witness-watcher",
 		"service_aid": s.Identity.AID,
 		// What this instance actually offers, so an operator and a relying
 		// party read the same answer rather than inferring it from a 404.
 		"roles": RolesFromEnv().Enabled(),
+		// Whom this request was counted as, which is the address the rate
+		// limit is kept by. Behind a proxy it shows whether the forwarding
+		// header was believed: a caller told its own address was counted
+		// alone, and one told the proxy's shares a limit with everybody.
+		"caller": clientIP(r),
 	})
 }
 

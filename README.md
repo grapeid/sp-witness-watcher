@@ -36,10 +36,13 @@ described in its architecture decision records:
 | `POST` | `/witness/event` | witness | Verify and store a key event, return a signed receipt |
 | `GET` | `/witness/kel/{aid}` | witness | Serve the stored key event log replica |
 | `GET` | `/witness/kel/{aid}/tip?nonce=` | witness | How far the replica goes: the highest sequence number held with nothing missing below it, and that event's identifier, signed with this witness's key together with the nonce |
+| `GET` | `/witness/kel/{aid}/event/{sn}` | witness | One held event as its controller published and signed it |
+| `GET` | `/witness/ksn/{aid}` | witness | How far this witness holds the log, as a KERI key state notice (the reply `/ksn/{witness}`) dated now and signed with this witness's key. Answered from what is held only to a reader that presents the log's inception in `X-Inception-Event`; anybody else is told, signed, that nothing is held |
+| `GET` | `/witness/loc/{key}` | witness | Where this witness is reached, as a KERI `/loc/scheme` reply signed with its key: only for its own key, and only when `WW_WITNESS_PUBLIC_URL` is set |
 | `GET` | `/public/kel-digest?aid=&seq=` | watcher | Signed digest at a sequence number, with `observed_since` |
 | `POST` | `/public/kel-check` | watcher | Peer cross-check: does your digest match mine? |
 | `POST` | `/enroll` | both | Start witnessing and watching an identity; returns where to send events |
-| `GET` | `/health` | — | Liveness |
+| `GET` | `/health` | — | Liveness, the roles offered, and the address this caller was counted as |
 
 The witness and watcher routes are also served under `/api` (`/api/witness/...`,
 `/api/public/...`, `/api/health`), which is where an Identity Agent addresses
@@ -133,6 +136,26 @@ digest matches is still told to fetch the log. `first_seen_at` dates the first
 digest held at that place; a digest served later can be recomputed from what is
 held, so it is a date for the first sighting and not a history of the digest.
 
+`GET /witness/ksn/{aid}` and `GET /witness/loc/{key}` are built and signed by
+identity-bot's `witnessproto` (`SignedKeyStateNotice`, `SignedWitnessLocation`),
+so they are byte for byte what an Identity Agent acting as a witness serves.
+An Identity Agent asks for the notice before it believes anything else a
+witness serves: when it checks a key log another party presents, and when it
+restores an identity from its witnesses. The notice states the log up to the
+unbroken tip, as the tip route does, from the bytes each event was published
+as; a log held from before this witness kept those bytes cannot be stated, and
+is answered `503`. `contract/` runs identity-bot's own witness client against
+this service's router; see [contract/README.md](contract/README.md).
+
+Two limits, each with a known fix that is not built yet. A reader that signs
+its read as the identity or its delegator, which an Identity Agent acting as a
+witness also answers, is answered here as for a log not held; no client signs a
+read of the notice today, and the fix is to verify that signature against the
+key in force in the held log. A log with an event stored before this service
+kept published bytes cannot be stated; the fix is to keep the bytes and
+signature when the controller sends that event again, which today is answered
+with its receipt and nothing written.
+
 The shared fixture both this service and an Identity Agent's `FetchLog` test
 against is `witnessproto.KelLogContractFixture` (a multi-key identity with a
 conflicting event); `internal/api/a_watcher_serves_what_the_agent_fetches_test.go`
@@ -153,6 +176,13 @@ Test:
 go build ./... && go vet ./... && go test ./...
 ```
 
+The contract test against the Identity Agent core's own witness client, which
+needs git and network access to fetch identity-bot at the pinned commit:
+
+```bash
+go run ./scripts/contract
+```
+
 Docker:
 
 ```bash
@@ -169,7 +199,8 @@ docker run -p 8092:8092 -v ww-data:/data sp-witness-watcher
 | `HOST` | `0.0.0.0` | Listen address |
 | `WW_ROLES` | both | `witness`, `watcher`, or `witness,watcher` |
 | `TRUSTED_PROXIES` | none | Comma-separated IPs or CIDRs of the reverse proxies in front of this service. A forwarding header (`X-Forwarded-For`) is believed only from these; from anyone else it is ignored, so a caller cannot choose the address it is rate limited or recorded as. |
-| `WW_WITNESS_PUBLIC_URL` | the host the request arrived on | Public base URL of the witness role, returned by `/enroll` |
+| `CLIENT_ADDRESS_HEADER` | none | The name of a header in which a trusted proxy states the caller's address itself on every request (on Fly, `Fly-Client-IP`). Read only on a connection from one of `TRUSTED_PROXIES`. When it is set, the caller is the one address that header holds; if the header is missing, sent more than once or not an address, the connection is counted and `X-Forwarded-For` is not read. Set it only for a header the proxy overwrites, never one it passes through from the caller: `X-Forwarded-For` and `Forwarded` are refused here. |
+| `WW_WITNESS_PUBLIC_URL` | the host the request arrived on | Public base URL of the witness role, returned by `/enroll`, and the address `/witness/loc/{key}` signs. That route signs only this setting, never the host a request names, so with it unset no location is given |
 | `WW_WATCHER_PUBLIC_URL` | the host the request arrived on | Public base URL of the watcher role, returned by `/enroll` |
 
 ## Running it in production

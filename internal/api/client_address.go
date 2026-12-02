@@ -46,7 +46,9 @@ func isTrustedProxy(ip string, proxies []*net.IPNet) bool {
 }
 
 // clientIP is the address of the connection, unless that connection is from a
-// configured trusted proxy, in which case it is the nearest address in
+// configured trusted proxy. Then, where CLIENT_ADDRESS_HEADER names a header,
+// it is the one address that header holds, or the connection if it holds
+// anything else. With no such header configured it is the nearest address in
 // X-Forwarded-For that is not itself a trusted proxy. A forwarding header from
 // anybody else is ignored: it is whatever the caller chose to write, and
 // believing it lets a caller pick a fresh identity for every request, which
@@ -60,6 +62,21 @@ func clientIP(r *http.Request) string {
 	if len(proxies) == 0 || !isTrustedProxy(host, proxies) {
 		return host
 	}
+	// A proxy that states the caller in a header of its own, which it sets
+	// itself on every request, is read from that header and from nothing
+	// else. It is believed only on a connection from a trusted proxy, only
+	// when it comes once, and only when it is an address. Otherwise the
+	// connection is counted: a proxy that passed the caller's own copy along
+	// beside its own, or left the header out, is not one whose word on the
+	// caller can be taken, and counting the proxy shows in health at once.
+	if name := clientAddressHeader(); name != "" {
+		if stated := r.Header.Values(name); len(stated) == 1 {
+			if ip := net.ParseIP(strings.TrimSpace(stated[0])); ip != nil {
+				return ip.String()
+			}
+		}
+		return host
+	}
 	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 	for i := len(hops) - 1; i >= 0; i-- {
 		hop := strings.TrimSpace(hops[i])
@@ -67,8 +84,25 @@ func clientIP(r *http.Request) string {
 			continue
 		}
 		if !isTrustedProxy(hop, proxies) {
+			// One form for one address, so the same caller written two
+			// ways is not counted as two.
+			if ip := net.ParseIP(hop); ip != nil {
+				return ip.String()
+			}
 			return hop
 		}
 	}
 	return host
+}
+
+// clientAddressHeader is the header CLIENT_ADDRESS_HEADER names, or none. The
+// forwarding headers a proxy appends to are refused: their first line is the
+// caller's own, so naming one here would believe whatever a caller wrote.
+func clientAddressHeader() string {
+	name := http.CanonicalHeaderKey(strings.TrimSpace(os.Getenv("CLIENT_ADDRESS_HEADER")))
+	switch name {
+	case "X-Forwarded-For", "Forwarded":
+		return ""
+	}
+	return name
 }
