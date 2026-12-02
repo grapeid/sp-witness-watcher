@@ -114,9 +114,41 @@ func TestAProxysOwnHeaderNamesTheCallerOnlyFromATrustedProxy(t *testing.T) {
 		t.Fatalf("through a trusted proxy the caller is %s, want the address the proxy stated", got)
 	}
 	r.Header.Set("Fly-Client-IP", "not an address")
-	if got := clientIP(r); got != "198.51.100.7" {
-		t.Fatalf("a header that holds no address was used: %s", got)
+	if got := clientIP(r); got != "10.1.2.3" {
+		t.Fatalf("a header that holds no address: the caller is %s, want the connection", got)
 	}
+	r.Header.Del("Fly-Client-IP")
+	if got := clientIP(r); got != "10.1.2.3" {
+		t.Fatalf("a configured header that is missing: the caller is %s, want the connection, not X-Forwarded-For", got)
+	}
+	// A caller's own copy ahead of the proxy's is not believed.
+	r.Header.Add("Fly-Client-IP", "6.6.6.6")
+	r.Header.Add("Fly-Client-IP", "203.0.113.50")
+	if got := clientIP(r); got != "10.1.2.3" {
+		t.Fatalf("a header sent twice: the caller is %s, want the connection", got)
+	}
+	// One address written two ways is one caller.
+	for _, form := range []string{"::ffff:203.0.113.50", "203.0.113.50"} {
+		r.Header.Set("Fly-Client-IP", form)
+		if got := clientIP(r); got != "203.0.113.50" {
+			t.Fatalf("%s is counted as %s, want 203.0.113.50", form, got)
+		}
+	}
+	for _, form := range []string{"2001:DB8::1", "2001:db8:0::1"} {
+		r.Header.Set("Fly-Client-IP", form)
+		if got := clientIP(r); got != "2001:db8::1" {
+			t.Fatalf("%s is counted as %s, want 2001:db8::1", form, got)
+		}
+	}
+	// A forwarding header a proxy appends to cannot be named as the header.
+	for _, name := range []string{"X-Forwarded-For", "x-forwarded-for", "Forwarded"} {
+		t.Setenv("CLIENT_ADDRESS_HEADER", name)
+		r.Header.Set("X-Forwarded-For", "6.6.6.6, 198.51.100.7")
+		if got := clientIP(r); got != "198.51.100.7" {
+			t.Fatalf("with %s named as the header the caller is %s, want it read as a forwarding header", name, got)
+		}
+	}
+	t.Setenv("CLIENT_ADDRESS_HEADER", "Fly-Client-IP")
 	r.Header.Set("Fly-Client-IP", "203.0.113.50")
 	r.RemoteAddr = "192.0.2.9:4000"
 	if got := clientIP(r); got != "192.0.2.9" {
