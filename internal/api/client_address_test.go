@@ -159,4 +159,8 @@ func TestAProxysOwnHeaderNamesTheCallerOnlyFromATrustedProxy(t *testing.T) {
 	if got := clientIP(r); got != "198.51.100.7" {
 		t.Fatalf("with no header configured the caller is %s, want the one X-Forwarded-For names", got)
 	}
+	r.Header.Set("X-Forwarded-For", "6.6.6.6, ::ffff:198.51.100.7")
+	if got := clientIP(r); got != "198.51.100.7" {
+		t.Fatalf("an address X-Forwarded-For writes as IPv6 is counted as %s, want 198.51.100.7", got)
+	}
 }
