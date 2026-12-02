@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -58,5 +59,35 @@ func TestAHeaderCannotGetPastTheLimitOnTheCrossCheck(t *testing.T) {
 	}
 	if !limited {
 		t.Fatal("200 cross-checks from one connection were never limited")
+	}
+}
+
+// Health tells a caller whom it was counted as, so an operator behind a proxy
+// can see whether callers are counted apart.
+//
+// Fails when health names the connection where a trusted proxy forwarded the
+// caller, or believes the header from a stranger.
+func TestHealthSaysWhomTheCallerWasCountedAs(t *testing.T) {
+	t.Setenv("TRUSTED_PROXIES", "10.0.0.0/8")
+	router, _ := hexWorld(t)
+	ask := func(from, forwarded string) string {
+		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		req.RemoteAddr = from
+		req.Header.Set("X-Forwarded-For", forwarded)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		var body struct {
+			Caller string `json:"caller"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("health did not answer JSON: %v", err)
+		}
+		return body.Caller
+	}
+	if got := ask("10.1.2.3:4000", "198.51.100.7"); got != "198.51.100.7" {
+		t.Errorf("through a trusted proxy the caller is reported as %q, want the forwarded address", got)
+	}
+	if got := ask("203.0.113.9:4000", "198.51.100.7"); got != "203.0.113.9" {
+		t.Errorf("a stranger's forwarding header was believed: %q", got)
 	}
 }

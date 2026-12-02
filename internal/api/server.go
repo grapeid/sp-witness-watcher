@@ -99,6 +99,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		// What this instance actually offers, so an operator and a relying
 		// party read the same answer rather than inferring it from a 404.
 		"roles": RolesFromEnv().Enabled(),
+		// Whom this request was counted as, which is the address the rate
+		// limit is kept by. Behind a proxy it shows whether the forwarding
+		// header was believed: a caller told its own address was counted
+		// alone, and one told the proxy's shares a limit with everybody.
+		"caller": clientIP(r),
 	})
 }
 

@@ -42,7 +42,7 @@ described in its architecture decision records:
 | `GET` | `/public/kel-digest?aid=&seq=` | watcher | Signed digest at a sequence number, with `observed_since` |
 | `POST` | `/public/kel-check` | watcher | Peer cross-check: does your digest match mine? |
 | `POST` | `/enroll` | both | Start witnessing and watching an identity; returns where to send events |
-| `GET` | `/health` | — | Liveness |
+| `GET` | `/health` | — | Liveness, the roles offered, and the address this caller was counted as |
 
 The witness and watcher routes are also served under `/api` (`/api/witness/...`,
 `/api/public/...`, `/api/health`), which is where an Identity Agent addresses
