@@ -104,10 +104,11 @@ func TestAnyOtherReaderIsToldNothingIsHeld(t *testing.T) {
 	interaction := c.log[1]
 
 	for name, presented := range map[string][]byte{
-		"nothing presented":                 nil,
-		"another identity's inception":      stranger.log[0],
-		"an interaction, not an inception":  interaction,
-		"the inception with a byte changed": append(append([]byte{}, c.log[0][:len(c.log[0])-1]...), ' '),
+		"nothing presented":                nil,
+		"another identity's inception":     stranger.log[0],
+		"an interaction, not an inception": interaction,
+		// The same fields, so equal once parsed, but not the bytes published.
+		"the inception re-spaced": append([]byte(" "), c.log[0]...),
 	} {
 		rec := askKeyState(t, router, "/witness/ksn/"+c.aid, presented)
 		ks := stated(t, rec, srv.Identity.AID, c.aid)
