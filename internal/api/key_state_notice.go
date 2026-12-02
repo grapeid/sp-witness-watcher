@@ -12,6 +12,8 @@ import (
 
 	"github.com/LF-Decentralized-Trust-labs/identity-bot/identity-agent-core/witnessproto"
 	"github.com/go-chi/chi/v5"
+
+	"github.com/grapeid/sp-witness-watcher/internal/store"
 )
 
 // A witness's live, signed answers about itself: the key state notice (KERI's
@@ -55,45 +57,59 @@ func answerOnlyToThisAsker(w http.ResponseWriter) {
 }
 
 // mayReadByInception is whether req presents the inception event of aid's log
-// exactly as this witness holds it: the rule an Identity Agent acting as a
-// witness reads by (witness.MayRead in the core). Only somebody the controller
+// exactly as this witness holds it, and, when it does, that log as held. It
+// is the rule an Identity Agent acting as a witness reads by (witness.MayRead
+// in the core). Only somebody the controller
 // gave the log to can reproduce its inception, and that reader learns only
 // that this witness holds a log it already holds the start of. Anybody else is
 // answered exactly as though nothing were held, so a stranger learns nothing
 // from the answer about whom this witness witnesses.
 //
+// A held log that cannot be read is an error, never "nothing held": this witness
+// signs what it answers, and must not sign that it holds nothing for a log it
+// holds but could not read.
+//
 // The core also answers the identity itself, or the one it is delegated from,
 // when it signs the read. No Identity Agent signs a read of a key state notice
 // (it signs only reads under /witness/kel/), so that proof is not read here.
-func (s *Server) mayReadByInception(aid string, req *http.Request) bool {
+func (s *Server) mayReadByInception(aid string, req *http.Request) ([]store.HeldEvent, bool, error) {
 	h := req.Header.Get(headerInception)
 	if aid == "" || h == "" || len(h) > maxInceptionHeader {
-		return false
+		return nil, false, nil
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(h)
 	if err != nil {
-		return false
+		return nil, false, nil
 	}
 	var presented map[string]interface{}
 	if json.Unmarshal(raw, &presented) != nil {
-		return false
+		return nil, false, nil
 	}
 	if t, _ := presented["t"].(string); t != "icp" && t != "dip" {
-		return false
+		return nil, false, nil
 	}
 	held, err := s.Store.UnbrokenLog(aid)
-	if err != nil || len(held) == 0 {
-		return false
+	if err != nil {
+		return nil, false, err
 	}
+	if len(held) == 0 || !sameInception(raw, presented, held[0]) {
+		return nil, false, nil
+	}
+	return held, true, nil
+}
+
+// sameInception is whether the presented inception, raw and parsed, is the
+// one held.
+func sameInception(raw []byte, presented map[string]interface{}, held store.HeldEvent) bool {
 	// The bytes are compared with the bytes the controller published. Only an
 	// inception held from before this witness kept the bytes is compared by its
 	// parsed fields, as the core does.
-	if held[0].RawB64 != "" {
-		b, err := base64.StdEncoding.DecodeString(held[0].RawB64)
+	if held.RawB64 != "" {
+		b, err := base64.StdEncoding.DecodeString(held.RawB64)
 		return err == nil && bytes.Equal(raw, b)
 	}
 	var parsed map[string]interface{}
-	_ = json.Unmarshal([]byte(held[0].EventJSON), &parsed)
+	_ = json.Unmarshal([]byte(held.EventJSON), &parsed)
 	return parsed != nil && reflect.DeepEqual(presented, parsed)
 }
 
@@ -114,7 +130,11 @@ func (s *Server) handleWitnessKeyState(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "not an identifier")
 		return
 	}
-	mayRead := s.mayReadByInception(aid, r)
+	held, mayRead, err := s.mayReadByInception(aid, r)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "the key state could not be read")
+		return
+	}
 	// The headers a browser needs to hand the answer to a page go only on a
 	// read that presents the inception, as the core's do. A refused read
 	// carries none, so a page cannot tell a log not held from one not shown.
@@ -123,11 +143,6 @@ func (s *Server) handleWitnessKeyState(w http.ResponseWriter, r *http.Request) {
 	}
 	rec := witnessproto.NoKeyState(aid)
 	if mayRead {
-		held, err := s.Store.UnbrokenLog(aid)
-		if err != nil {
-			writeErr(w, http.StatusServiceUnavailable, "the key state could not be read")
-			return
-		}
 		logged := make([]witnessproto.LoggedEvent, len(held))
 		for i, e := range held {
 			logged[i] = witnessproto.LoggedEvent{SequenceNum: e.SequenceNum, RawBytesB64: e.RawB64, StoredAt: e.ReceivedAt}

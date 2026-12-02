@@ -274,3 +274,13 @@ func TestNoLocationIsGivenForAnotherKeyOrWithoutAConfiguredAddress(t *testing.T)
 		t.Fatal("a location that is not http or https was signed")
 	}
 }
+
+func TestALogThatCannotBeReadIsNotSignedAsEmpty(t *testing.T) {
+	srv, router := aWitness(t)
+	c := newController(t)
+	witnessed(t, router, c)
+	srv.Store.Close()
+	if rec := askKeyState(t, router, "/witness/ksn/"+c.aid, c.log[0]); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a store that cannot be read answered %d: %s", rec.Code, rec.Body.String())
+	}
+}
