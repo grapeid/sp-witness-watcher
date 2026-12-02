@@ -57,6 +57,12 @@ func (s *Server) Router() chi.Router {
 		r.Get("/kel/{aid}", s.handleWitnessKel)
 		r.Get("/kel/{aid}/tip", s.handleWitnessKelTip)
 		r.Get("/kel/{aid}/event/{sn}", s.handleWitnessKelEvent)
+		// The witness's signed answers about itself, which an Identity Agent
+		// asks for before it believes anything this witness serves: how far it
+		// holds a log (the KERI key state notice), and where it is reached.
+		r.Get("/ksn/{aid}", s.handleWitnessKeyState)
+		r.Options("/ksn/{aid}", handleKeyStatePreflight)
+		r.Get("/loc/{key}", s.handleWitnessLocation)
 	}
 	if roles.Witness {
 		r.Route("/witness", witnessRoutes)
