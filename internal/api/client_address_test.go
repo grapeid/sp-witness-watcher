@@ -90,4 +90,41 @@ func TestHealthSaysWhomTheCallerWasCountedAs(t *testing.T) {
 	if got := ask("203.0.113.9:4000", "198.51.100.7"); got != "203.0.113.9" {
 		t.Errorf("a stranger's forwarding header was believed: %q", got)
 	}
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("health names its caller and may be cached: Cache-Control %q", got)
+	}
+}
+
+// A proxy's own header names the caller, and only that proxy is believed.
+//
+// Fails when the header is believed from a stranger, when something that is
+// not an address is taken from it, or when it is not preferred to
+// X-Forwarded-For on a trusted connection.
+func TestAProxysOwnHeaderNamesTheCallerOnlyFromATrustedProxy(t *testing.T) {
+	t.Setenv("TRUSTED_PROXIES", "10.0.0.0/8")
+	t.Setenv("CLIENT_ADDRESS_HEADER", "Fly-Client-IP")
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "10.1.2.3:4000"
+	r.Header.Set("X-Forwarded-For", "6.6.6.6, 198.51.100.7")
+	r.Header.Set("Fly-Client-IP", "203.0.113.50")
+	if got := clientIP(r); got != "203.0.113.50" {
+		t.Fatalf("through a trusted proxy the caller is %s, want the address the proxy stated", got)
+	}
+	r.Header.Set("Fly-Client-IP", "not an address")
+	if got := clientIP(r); got != "198.51.100.7" {
+		t.Fatalf("a header that holds no address was used: %s", got)
+	}
+	r.Header.Set("Fly-Client-IP", "203.0.113.50")
+	r.RemoteAddr = "192.0.2.9:4000"
+	if got := clientIP(r); got != "192.0.2.9" {
+		t.Fatalf("a stranger writing the proxy's header was believed: %s", got)
+	}
+	t.Setenv("CLIENT_ADDRESS_HEADER", "")
+	r.RemoteAddr = "10.1.2.3:4000"
+	if got := clientIP(r); got != "198.51.100.7" {
+		t.Fatalf("with no header configured the caller is %s, want the one X-Forwarded-For names", got)
+	}
 }

@@ -46,8 +46,10 @@ func isTrustedProxy(ip string, proxies []*net.IPNet) bool {
 }
 
 // clientIP is the address of the connection, unless that connection is from a
-// configured trusted proxy, in which case it is the nearest address in
-// X-Forwarded-For that is not itself a trusted proxy. A forwarding header from
+// configured trusted proxy. Then it is the address in the header named by
+// CLIENT_ADDRESS_HEADER, where one is configured and holds an address, and
+// otherwise the nearest address in X-Forwarded-For that is not itself a
+// trusted proxy. A forwarding header from
 // anybody else is ignored: it is whatever the caller chose to write, and
 // believing it lets a caller pick a fresh identity for every request, which
 // defeats every rate limit and lets a sender be recorded as someone else.
@@ -59,6 +61,14 @@ func clientIP(r *http.Request) string {
 	proxies := trustedProxies()
 	if len(proxies) == 0 || !isTrustedProxy(host, proxies) {
 		return host
+	}
+	// A proxy that states the caller in a header of its own, which it sets
+	// itself on every request, is read from that header. It is believed only
+	// on a connection from a trusted proxy, and only when it is an address.
+	if name := strings.TrimSpace(os.Getenv("CLIENT_ADDRESS_HEADER")); name != "" {
+		if stated := strings.TrimSpace(r.Header.Get(name)); net.ParseIP(stated) != nil {
+			return stated
+		}
 	}
 	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 	for i := len(hops) - 1; i >= 0; i-- {

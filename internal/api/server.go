@@ -93,6 +93,8 @@ func (s *Server) Router() chi.Router {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	// The answer names this caller, so no cache may give it to another.
+	w.Header().Set("Cache-Control", "no-store")
 	jsonOK(w, map[string]interface{}{
 		"status": "active", "service": "sp-witness-watcher",
 		"service_aid": s.Identity.AID,

@@ -199,6 +199,7 @@ docker run -p 8092:8092 -v ww-data:/data sp-witness-watcher
 | `HOST` | `0.0.0.0` | Listen address |
 | `WW_ROLES` | both | `witness`, `watcher`, or `witness,watcher` |
 | `TRUSTED_PROXIES` | none | Comma-separated IPs or CIDRs of the reverse proxies in front of this service. A forwarding header (`X-Forwarded-For`) is believed only from these; from anyone else it is ignored, so a caller cannot choose the address it is rate limited or recorded as. |
+| `CLIENT_ADDRESS_HEADER` | none | The name of a header in which a trusted proxy states the caller's address itself on every request (on Fly, `Fly-Client-IP`). Read only on a connection from one of `TRUSTED_PROXIES`, and only when it holds an address; otherwise `X-Forwarded-For` is read as above. Set it only for a header the proxy overwrites, never one it passes through from the caller. |
 | `WW_WITNESS_PUBLIC_URL` | the host the request arrived on | Public base URL of the witness role, returned by `/enroll`, and the address `/witness/loc/{key}` signs. That route signs only this setting, never the host a request names, so with it unset no location is given |
 | `WW_WATCHER_PUBLIC_URL` | the host the request arrived on | Public base URL of the watcher role, returned by `/enroll` |
 
