@@ -147,6 +147,15 @@ as; a log held from before this witness kept those bytes cannot be stated, and
 is answered `503`. `contract/` runs identity-bot's own witness client against
 this service's router; see [contract/README.md](contract/README.md).
 
+Two limits, each with a known fix that is not built yet. A reader that signs
+its read as the identity or its delegator, which an Identity Agent acting as a
+witness also answers, is answered here as for a log not held; no client signs a
+read of the notice today, and the fix is to verify that signature against the
+key in force in the held log. A log with an event stored before this service
+kept published bytes cannot be stated; the fix is to keep the bytes and
+signature when the controller sends that event again, which today is answered
+with its receipt and nothing written.
+
 The shared fixture both this service and an Identity Agent's `FetchLog` test
 against is `witnessproto.KelLogContractFixture` (a multi-key identity with a
 conflicting event); `internal/api/a_watcher_serves_what_the_agent_fetches_test.go`
