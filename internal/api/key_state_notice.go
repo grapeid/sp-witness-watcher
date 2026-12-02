@@ -59,8 +59,8 @@ func answerOnlyToThisAsker(w http.ResponseWriter) {
 // witness reads by (witness.MayRead in the core). Only somebody the controller
 // gave the log to can reproduce its inception, and that reader learns only
 // that this witness holds a log it already holds the start of. Anybody else is
-// answered exactly as though nothing were held, so a stranger cannot learn from
-// this route whom this witness witnesses.
+// answered exactly as though nothing were held, so a stranger learns nothing
+// from the answer about whom this witness witnesses.
 //
 // The core also answers the identity itself, or the one it is delegated from,
 // when it signs the read. No Identity Agent signs a read of a key state notice
