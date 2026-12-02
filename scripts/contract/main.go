@@ -62,6 +62,11 @@ func run(testArgs []string) error {
 			return err
 		}
 	}
+	// go.work lives in a temporary directory, so a relative path would be
+	// read from there and not from where the command was run.
+	if ib, err = filepath.Abs(ib); err != nil {
+		return err
+	}
 	if err := atCommit(ib, commit); err != nil {
 		return err
 	}
