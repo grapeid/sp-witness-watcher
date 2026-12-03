@@ -413,6 +413,9 @@ func (s *Server) handleWitnessKel(w http.ResponseWriter, r *http.Request) {
 		if p, ok := published[digest.EventSeq(ev)]; ok && p.RawB64 != "" && p.CesrSignature != "" {
 			ev["raw_bytes_b64"] = p.RawB64
 			ev["cesr_signature"], ev["cesr_signatures"] = servedSignatures(p.CesrSignature)
+			if said, _ := ev["d"].(string); said != "" {
+				ev["witness_receipts"] = s.ownReceiptOf(said)
+			}
 		}
 	}
 	// The other histories seen, which is what lets a verifier holding the first one
@@ -748,5 +751,42 @@ func (s *Server) handleWitnessKelEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	first, all := servedSignatures(sig)
-	jsonOK(w, map[string]interface{}{"raw_bytes_b64": raw, "cesr_signature": first, "cesr_signatures": all})
+	out := map[string]interface{}{"raw_bytes_b64": raw, "cesr_signature": first, "cesr_signatures": all}
+	if said := saidOfPublished(raw); said != "" {
+		out["witness_receipts"] = s.ownReceiptOf(said)
+	}
+	jsonOK(w, out)
+}
+
+// ownReceiptOf is this witness's receipt of an event it holds, in the form an
+// Identity Agent counts (witness_receipts: the witness and its signature over
+// the event's identifier, as handleWitnessEvent signs it). Served with the log,
+// because a reader counts receipts from the copy it is shown: without them a
+// restored identity whose only witnesses are this service waited for ever for
+// receipts it had in fact been given.
+func (s *Server) ownReceiptOf(said string) []map[string]interface{} {
+	return []map[string]interface{}{{
+		"witness":        s.Identity.AID,
+		"cesr_signature": s.Identity.CESRSignature([]byte(said)),
+	}}
+}
+
+// saidOfPublished reads the identifier out of an event's published bytes,
+// given in base64; empty when they cannot be read.
+func saidOfPublished(rawB64 string) string {
+	raw, err := base64.StdEncoding.DecodeString(rawB64)
+	if err != nil {
+		if raw, err = base64.RawURLEncoding.DecodeString(rawB64); err != nil {
+			if raw, err = base64.URLEncoding.DecodeString(rawB64); err != nil {
+				return ""
+			}
+		}
+	}
+	var ev struct {
+		D string `json:"d"`
+	}
+	if json.Unmarshal(raw, &ev) != nil {
+		return ""
+	}
+	return ev.D
 }
