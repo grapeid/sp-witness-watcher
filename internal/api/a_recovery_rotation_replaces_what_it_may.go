@@ -82,7 +82,12 @@ func (s *Server) accept(aid string, seq int, event map[string]interface{}, raw [
 			return "", err
 		}
 		if !replaces {
-			return "", conflict
+			// The same rotation, sent twice, can have replaced that interaction
+			// by now: it is held, and answered so.
+			if held, _, ok, herr := s.Store.EventAt(aid, seq); herr == nil && ok && held == rawB64 {
+				kelDigest, _, conflict = s.Store.AcceptEvent(aid, seq, event, rawB64, sigs)
+			}
+			return kelDigest, conflict
 		}
 	}
 	return s.Store.Supersede(aid, seq, event, rawB64, sigs, s.receiptOver)

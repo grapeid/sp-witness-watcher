@@ -86,8 +86,8 @@ and is no longer served.
 
 A log that went on after its recovery may reach a witness that still holds the
 replaced interactions. Its later events cannot be verified until the rotation
-arrives; they are answered `duplicate_sequence`, on which an Identity Agent sends
-the rotation.
+arrives. Those at a place the witness holds are answered `duplicate_sequence`, on
+which an Identity Agent sends the rotation.
 
 Two limits. A delegated rotation at a held place is refused, and kept and served
 as a conflict: whether it may replace anything turns on the delegator's log,
@@ -96,12 +96,12 @@ interaction this witness holds, and a reader may take its recovery for a second
 history. A log this witness cannot verify whole, because it holds an event from
 before published bytes were kept or has an empty place, replaces nothing. When
 the log below the rotation's place is whole, the rotation is refused, and kept
-and served as a conflict; when it is not, no event after it can be checked, and
-the rotation is answered `400` and not kept.
+and served as a conflict; when it is not, the rotation cannot be checked, and is
+answered `400` and not kept.
 
 An answer of `400` or `409` is this witness's judgement of the event. When its
-database could not be read or written it answers `503`, and the event is to be
-sent again.
+database could not be read or written, or a recovery was stored while the event
+was judged, it answers `503`, and the event is to be sent again.
 
 ### Repairing events stored before sequence numbers were read as hex
 

@@ -263,7 +263,22 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	// What is kept and served is the signatures that verified, as attached.
 	sigField := store.EncodeSignatures(verified)
-	switch err := eventBelongsHere(rawEvent, events); {
+	belongs := eventBelongsHere(rawEvent, events)
+	if errors.Is(belongs, errAnotherPrior) {
+		// The signatures were checked against the log as read after events was. A
+		// recovery stored between the two is no fault of the event, which is then
+		// judged from the start when it is sent again. It is not judged on the
+		// later log here: its signatures may have been checked on the earlier.
+		now, err := s.Store.GetKELEvents(req.AID)
+		if err == nil && !errors.Is(eventBelongsHere(rawEvent, now), errAnotherPrior) {
+			err = errors.New("a recovery rotation was stored while the event was judged")
+		}
+		if err != nil {
+			writeTryAgain(w, err)
+			return
+		}
+	}
+	switch err := belongs; {
 	case (errors.Is(err, errNoPredecessor) || errors.Is(err, errNextDisagrees)) && len(events) == 0:
 		// Nothing held back for an identity this witness holds nothing of:
 		// its controller sends its inception first.
@@ -632,12 +647,13 @@ func writePlaceTaken(w http.ResponseWriter, reason string) {
 }
 
 // writeTryAgain answers an event this witness could not judge or store because
-// its database did not read or write, as when it is busy. Never a 4xx: an
+// its database did not read or write, as when it is busy, or the log changed
+// meanwhile. Never a 4xx: an
 // Identity Agent takes that as this witness's judgement of the event, and may not
 // send a recovery rotation again.
 func writeTryAgain(w http.ResponseWriter, err error) {
 	log.Printf("[witness] an event was neither judged nor stored: %v", err)
-	writeErr(w, http.StatusServiceUnavailable, "this witness could not read or write its log; send the event again")
+	writeErr(w, http.StatusServiceUnavailable, "this witness could not judge or store the event now; send it again")
 }
 
 type ipLimiter struct {

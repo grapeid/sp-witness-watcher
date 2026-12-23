@@ -733,6 +733,36 @@ func TestALogThatCannotBeReadIsNoJudgement(t *testing.T) {
 	wantStatus(t, postEvent(t, w.router, aid, rot.raw, b.priv), 503, "an event")
 }
 
+// The event after a recovery arrives while the recovery is being stored. It is not
+// answered that it follows another event because the log was read just before.
+func TestAnEventIsNotRefusedForALogReadBeforeARecovery(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	w.srv.lim = newIPLimiter(1<<30, time.Minute)
+	for round := 0; round < 60; round++ {
+		aid, icp, a, b := anIdentity(t)
+		c := newKeyPair(t)
+		wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+		wantStatus(t, postEvent(t, w.router, aid, saying(t, aid, icp.said, 1, "one").raw, a.priv), 200, "an interaction")
+		rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, c))
+		after := saying(t, aid, rot.said, 2, "after")
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for n := 0; n < 4; n++ {
+					if rec := postEvent(t, w.router, aid, after.raw, b.priv); strings.Contains(rec.Body.String(), errAnotherPrior.Error()) {
+						t.Errorf("round %d: %d %s", round, rec.Code, rec.Body)
+					}
+				}
+			}()
+		}
+		w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "the recovery")
+		wg.Wait()
+		w.receiptIn(postEvent(t, w.router, aid, after.raw, b.priv), after, "the event after it")
+	}
+}
+
 // Two events in a row reach the witness together. Whichever is judged first, the
 // second is not left waiting for a first that has already arrived.
 func TestAnEventDoesNotWaitForOneThatHasArrived(t *testing.T) {
