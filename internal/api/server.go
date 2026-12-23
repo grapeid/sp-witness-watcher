@@ -231,7 +231,11 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 	// its prior, the event this witness holds one place before it. Without
 	// this anybody could plant an inception, under an identifier no witness
 	// holds yet, that its real controller never made.
-	events, _ := s.Store.GetKELEvents(req.AID)
+	events, err := s.Store.GetKELEvents(req.AID)
+	if err != nil {
+		writeTryAgain(w, err)
+		return
+	}
 	// The controller's signature, checked against the key in force as this
 	// witness holds the log, before the event is held back or counted as a
 	// conflict: otherwise anybody could fill an identity's escrow, or record
@@ -241,7 +245,16 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 	// order.
 	verified, err := verifyControllerSignatures(rawEvent, offered, s.publishedLog(req.AID), s.tipOf(req.AID))
 	if err != nil {
-		if s.onAnotherBranch(req.AID, rawEvent) {
+		if unread(err) != nil {
+			writeTryAgain(w, err)
+			return
+		}
+		another, berr := s.onAnotherBranch(req.AID, rawEvent)
+		if berr != nil {
+			writeTryAgain(w, berr)
+			return
+		}
+		if another {
 			writePlaceTaken(w, "this witness holds another event at that place, and the one before it is not the one this event follows")
 			return
 		}
@@ -265,13 +278,21 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 		}
 		established, serr := s.Store.Established(req.AID)
 		if serr != nil {
-			writeErr(w, http.StatusInternalServerError, serr.Error())
+			writeTryAgain(w, serr)
 			return
 		}
 		if eerr := s.Store.EscrowEvent(req.AID, seqOrMinus(event), eventSAIDOf(event),
-			base64.StdEncoding.EncodeToString(rawEvent), sigField, senderOf(clientIP(r)), established); eerr != nil {
+			base64.StdEncoding.EncodeToString(rawEvent), sigField, senderOf(clientIP(r)), established); errors.Is(eerr, store.ErrEscrowFull) {
 			writeErr(w, http.StatusTooManyRequests, eerr.Error())
 			return
+		} else if eerr != nil {
+			writeTryAgain(w, eerr)
+			return
+		}
+		// The event before it can have arrived since this one was found to wait
+		// for it, and have found nothing waiting.
+		if tip, _, terr := s.Store.UnbrokenTip(req.AID); terr == nil && tip >= seqOrMinus(event)-1 {
+			s.promoteEscrowed(req.AID, seqOrMinus(event)-1)
 		}
 		status := http.StatusAccepted
 		if errors.Is(err, errNextDisagrees) {
@@ -302,23 +323,34 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 		// history, unless what is held at that place is a recovery rotation that
 		// replaces this event, which is what a recovery does to the interactions a
 		// retired key signed: that is no second history and is not kept or served
-		// as one (keripy does not call it duplicity either).
-		if msg, merr := signedMessage(rawEvent, verified); merr == nil && s.retiredByHeldRecovery(req.AID, seq, msg) {
-			writePlaceTaken(w, "this place holds a recovery rotation that replaces this event")
-			return
+		// as one, as the core's own witness judges it.
+		if msg, merr := signedMessage(rawEvent, verified); merr == nil {
+			retired, rerr := s.retiredByHeldRecovery(req.AID, seq, msg)
+			if rerr != nil {
+				writeTryAgain(w, rerr)
+				return
+			}
+			if retired {
+				writePlaceTaken(w, "this place holds a recovery rotation that replaces this event")
+				return
+			}
 		}
 		// Kept as published, beside the first, so this service can hand over both.
 		// The first stays; nothing held is rewritten.
 		if kerr := s.Store.KeepConflicting(req.AID, seq, eventSAIDOf(event),
 			base64.StdEncoding.EncodeToString(rawEvent), sigField); kerr != nil {
-			writeErr(w, http.StatusInternalServerError, kerr.Error())
+			writeTryAgain(w, kerr)
 			return
 		}
 		writePlaceTaken(w, err.Error())
 		return
 	}
-	if err != nil {
+	if errors.Is(err, store.ErrFollowsReplaced) {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		writeTryAgain(w, err)
 		return
 	}
 	// Events held back for this one are taken up now, in order, each checked
@@ -473,7 +505,11 @@ func (s *Server) handleKelDigest(w http.ResponseWriter, r *http.Request) {
 		rival = seen.RivalAtOrBelow
 		if seen.Held {
 			d, seenAt := seen.Digest, seen.At
-			since, _ := s.Store.ObservedSince(aid)
+			since, err := s.Store.ObservedSince(aid)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 			// first_seen_at is when this service saw the log through this place,
 			// from its own observation: it dates the first digest it held at that
 			// place, and a digest served later can be recomputed from what is held
@@ -595,6 +631,15 @@ func writePlaceTaken(w http.ResponseWriter, reason string) {
 	json.NewEncoder(w).Encode(map[string]string{"error": placeTaken, "reason": reason})
 }
 
+// writeTryAgain answers an event this witness could not judge or store because
+// its database did not read or write, as when it is busy. Never a 4xx: an
+// Identity Agent takes that as this witness's judgement of the event, and may not
+// send a recovery rotation again.
+func writeTryAgain(w http.ResponseWriter, err error) {
+	log.Printf("[witness] an event was neither judged nor stored: %v", err)
+	writeErr(w, http.StatusServiceUnavailable, "this witness could not read or write its log; send the event again")
+}
+
 type ipLimiter struct {
 	mu     sync.Mutex
 	hits   map[string][]time.Time
@@ -667,33 +712,34 @@ func (s *Server) tipOf(aid string) func() (int, error) {
 // retiredByHeldRecovery says whether the event held at sn is a recovery
 // rotation that replaces rival, an event at the same place: the log below sn
 // and the rival, with the held event admitted to it, leave the rival
-// superseded. Both are verified by keri-go, nothing on trust.
-func (s *Server) retiredByHeldRecovery(aid string, sn int, rival []byte) bool {
+// superseded. Both are verified by keri-go, nothing on trust. The error is a log
+// that could not be read.
+func (s *Server) retiredByHeldRecovery(aid string, sn int, rival []byte) (bool, error) {
 	if sn == 0 {
-		return false
+		return false, nil
 	}
 	prefix, err := s.Store.PublishedLogBefore(aid, sn)
 	if err != nil {
-		return false
+		return false, unread(err)
 	}
 	rawB64, sig, ok, err := s.Store.EventAt(aid, sn)
 	if err != nil || !ok {
-		return false
+		return false, err
 	}
 	raw, err := base64.StdEncoding.DecodeString(rawB64)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	held, err := signedMessage(raw, store.DecodeSignatures(sig))
 	if err != nil {
-		return false
+		return false, nil
 	}
 	branch, err := keri.ValidateSignedKEL(append(messagesOf(prefix), rival))
 	if err != nil {
-		return false
+		return false, nil
 	}
 	adm, err := branch.Admit(held)
-	return err == nil && adm.Supersedes > 0
+	return err == nil && adm.Supersedes > 0, nil
 }
 
 // promoteEscrowed takes up, in order from after seq, the events held back
@@ -718,7 +764,10 @@ func (s *Server) promoteEscrowed(aid string, seq int) {
 				s.Store.DropEscrowed(aid, e.SAID)
 				continue
 			}
-			held, _ := s.Store.GetKELEvents(aid)
+			held, err := s.Store.GetKELEvents(aid)
+			if err != nil {
+				return
+			}
 			if err := eventBelongsHere(raw, held); err != nil {
 				if !errors.Is(err, errNoPredecessor) && !errors.Is(err, errNextDisagrees) {
 					s.Store.DropEscrowed(aid, e.SAID)
@@ -726,6 +775,9 @@ func (s *Server) promoteEscrowed(aid string, seq int) {
 				continue
 			}
 			verified, err := verifyControllerSignatures(raw, store.DecodeSignatures(e.Signature), s.publishedLog(aid), s.tipOf(aid))
+			if unread(err) != nil {
+				return
+			}
 			if err != nil {
 				s.Store.DropEscrowed(aid, e.SAID)
 				continue

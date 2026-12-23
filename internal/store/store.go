@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -206,6 +207,10 @@ func (s *ServiceStore) EventAt(aid string, sn int) (rawB64, sig string, ok bool,
 	return rawB64, sig, rawB64 != "" && sig != "", nil
 }
 
+// ErrUnread is a log the database did not give: it says nothing about the log,
+// or about an event judged against it, which is then not judged.
+var ErrUnread = errors.New("this witness could not read what it holds; send it again")
+
 // PublishedEvent is one held event as its controller published and signed it:
 // the bytes, and every controller signature over them.
 type PublishedEvent struct {
@@ -238,7 +243,7 @@ func (s *ServiceStore) WholePublishedLog(aid string) ([]PublishedEvent, error) {
 func (s *ServiceStore) publishedLog(aid string, before int) ([]PublishedEvent, error) {
 	rows, err := s.db.Query(`SELECT sequence_num, raw_b64, cesr_signature FROM kel_events WHERE aid=? AND sequence_num>=0 AND sequence_num<? ORDER BY sequence_num`, aid, before)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w (%v)", ErrUnread, err)
 	}
 	defer rows.Close()
 	var out []PublishedEvent
@@ -246,7 +251,7 @@ func (s *ServiceStore) publishedLog(aid string, before int) ([]PublishedEvent, e
 		var at int
 		var rawB64, sig string
 		if err := rows.Scan(&at, &rawB64, &sig); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w (%v)", ErrUnread, err)
 		}
 		if at != len(out) {
 			return nil, fmt.Errorf("this witness does not hold place %d of the log", len(out))
@@ -262,7 +267,7 @@ func (s *ServiceStore) publishedLog(aid string, before int) ([]PublishedEvent, e
 		out = append(out, PublishedEvent{Raw: raw, Sigs: DecodeSignatures(sig)})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w (%v)", ErrUnread, err)
 	}
 	return out, nil
 }
@@ -373,11 +378,17 @@ type ConflictingEvent struct {
 // KeepConflicting keeps a correctly signed event that conflicts with the one
 // held at its place, exactly as published. Keeping it again is a no-op.
 //
-// A recovery rotation can be stored after the conflict was found and before this
-// is called. An interaction of the history it replaced is no second history, and
-// Supersede did not see it to settle, so it is not kept.
+// The log can change after the conflict was found and before this is called. An
+// event held at its place by now conflicts with nothing. An interaction of a
+// history a recovery rotation has replaced is no second history, and Supersede
+// did not see it to settle. Neither is kept.
 func (s *ServiceStore) KeepConflicting(aid string, sn int, said, rawB64, sig string) error {
 	return s.immediately(func(ctx context.Context, c *sql.Conn) error {
+		var held int
+		if err := c.QueryRowContext(ctx, `SELECT COUNT(1) FROM kel_events WHERE aid=? AND sequence_num=? AND json_extract(event_json, '$.d')=?`,
+			aid, sn, said).Scan(&held); err != nil || held > 0 {
+			return err
+		}
 		if isInteraction(rawB64) {
 			var replaced int
 			if err := c.QueryRowContext(ctx, `SELECT COUNT(1) FROM superseded_events WHERE aid=? AND (said=? OR

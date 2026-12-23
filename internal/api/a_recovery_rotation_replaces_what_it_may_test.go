@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -649,6 +650,109 @@ func TestARecoveryIsTakenThoughAnInteractionTakesItsPlaceFirst(t *testing.T) {
 		w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "the recovery")
 		<-done
 		w.tipIs(aid, 1, rot.said, "after the recovery")
+	}
+}
+
+// The owner's one recovery, sent several times at once, is taken once and every
+// sender is told so. It is no conflict with itself.
+func TestARecoverySentTwiceAtOnceIsNoConflictWithItself(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	w.srv.lim = newIPLimiter(1<<30, time.Minute)
+	for round := 0; round < 40; round++ {
+		aid, icp, a, b := anIdentity(t)
+		wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+		wantStatus(t, postEvent(t, w.router, aid, saying(t, aid, icp.said, 1, "one").raw, a.priv), 200, "an interaction")
+		rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+		answers := make([]*httptest.ResponseRecorder, 4)
+		var wg sync.WaitGroup
+		for i := range answers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				answers[i] = postEvent(t, w.router, aid, rot.raw, b.priv)
+			}()
+		}
+		wg.Wait()
+		for _, rec := range answers {
+			w.receiptIn(rec, rot, "the recovery")
+		}
+		if n := len(getLog(t, w.router, aid).Conflicting); n != 0 || rivalFlagAt(t, w.router, aid, "1") {
+			t.Fatalf("round %d: the recovery is served as %d conflicts with itself", round, n)
+		}
+	}
+}
+
+// An event sent while the database is busy was not judged, and its sender is told
+// to send it again and not that it is refused.
+func TestABusyDatabaseIsNotARefusal(t *testing.T) {
+	dir := t.TempDir()
+	w := startWitness(t, dir)
+	aid, icp, a, b := anIdentity(t)
+	wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+	wantStatus(t, postEvent(t, w.router, aid, saying(t, aid, icp.said, 1, "one").raw, a.priv), 200, "an interaction")
+	other, err := sql.Open("sqlite", filepath.Join(dir, "db", "witness-watcher.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	other.SetMaxOpenConns(1)
+	if _, err := other.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+	wantStatus(t, postEvent(t, w.router, aid, rot.raw, b.priv), 503, "a recovery while the database is busy")
+	if _, err := other.Exec("ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "the recovery, sent again")
+}
+
+// Whatever a log is needed for, one that cannot be read is no judgement of the
+// event, and leaves nothing kept as a conflict.
+func TestALogThatCannotBeReadIsNoJudgement(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	aid, icp, a, b := anIdentity(t)
+	wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+	rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+	w.srv.Store.Close()
+	if _, err := verifyControllerSignatures(rot.raw, []string{"0B" + strings.Repeat("A", 86)}, w.srv.publishedLog(aid), w.srv.tipOf(aid)); unread(err) == nil {
+		t.Errorf("the signature check: %v", err)
+	}
+	if _, err := w.srv.publishedLog(aid)(1); unread(err) == nil {
+		t.Errorf("the log before an event: %v", err)
+	}
+	if _, err := w.srv.replaces(aid, rot.raw, nil); err == nil {
+		t.Error("a rotation was judged against a log that was not read")
+	}
+	if _, err := w.srv.onAnotherBranch(aid, rot.raw); err == nil {
+		t.Error("an event's branch was judged against a log that was not read")
+	}
+	if _, err := w.srv.retiredByHeldRecovery(aid, 1, rot.raw); err == nil {
+		t.Error("a conflict was judged against a log that was not read")
+	}
+	wantStatus(t, postEvent(t, w.router, aid, rot.raw, b.priv), 503, "an event")
+}
+
+// Two events in a row reach the witness together. Whichever is judged first, the
+// second is not left waiting for a first that has already arrived.
+func TestAnEventDoesNotWaitForOneThatHasArrived(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	w.srv.lim = newIPLimiter(1<<30, time.Minute)
+	for round := 0; round < 60; round++ {
+		aid, icp, a, _ := anIdentity(t)
+		wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+		one := saying(t, aid, icp.said, 1, "one")
+		two := saying(t, aid, one.said, 2, "two")
+		var wg sync.WaitGroup
+		for _, e := range []madeEvent{two, one} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				postEvent(t, w.router, aid, e.raw, a.priv)
+			}()
+		}
+		wg.Wait()
+		w.tipIs(aid, 2, two.said, "both sent")
 	}
 }
 

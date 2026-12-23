@@ -93,10 +93,15 @@ Two limits. A delegated rotation at a held place is refused, and kept and served
 as a conflict: whether it may replace anything turns on the delegator's log,
 which is not read yet. So a delegated identity cannot recover here from an
 interaction this witness holds, and a reader may take its recovery for a second
-history. A log this
-witness cannot verify whole, because it holds an event from before published
-bytes were kept or has an empty place, replaces nothing: the rotation is
-answered as a conflict.
+history. A log this witness cannot verify whole, because it holds an event from
+before published bytes were kept or has an empty place, replaces nothing. When
+the log below the rotation's place is whole, the rotation is refused, and kept
+and served as a conflict; when it is not, no event after it can be checked, and
+the rotation is answered `400` and not kept.
+
+An answer of `400` or `409` is this witness's judgement of the event. When its
+database could not be read or written it answers `503`, and the event is to be
+sent again.
 
 ### Repairing events stored before sequence numbers were read as hex
 

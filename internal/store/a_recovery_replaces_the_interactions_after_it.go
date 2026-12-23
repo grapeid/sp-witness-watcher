@@ -42,6 +42,8 @@ type SupersededEvent struct {
 // place on, with no empty place (otherwise ErrConflict). So an interaction added
 // meanwhile is replaced with the rest, and a rotation added meanwhile stands.
 //
+// The rotation itself already held at its place is answered with what is held.
+//
 // The rolling digest at the rotation's place is a new one, first seen now; the
 // places after it are no longer held, so nothing is answered for them.
 //
@@ -63,6 +65,10 @@ func (s *ServiceStore) Supersede(aid string, seq int, event map[string]interface
 		}
 		if seq >= len(held) || digest.CurrentSeq(held) != len(held)-1 {
 			return fmt.Errorf("%w at seq %d: the log held is not whole there", ErrConflict, seq)
+		}
+		if there, _ := held[seq]["d"].(string); there == said {
+			// Sent twice at once, and stored by the other.
+			return c.QueryRowContext(ctx, `SELECT event_digest FROM kel_events WHERE aid=? AND sequence_num=?`, aid, seq).Scan(&kelDigest)
 		}
 		prior, _ := event["p"].(string)
 		if below, _ := held[seq-1]["d"].(string); below == "" || below != prior {

@@ -62,6 +62,12 @@ func TestTheStoreChecksAgainWhatAReplacementRestsOn(t *testing.T) {
 	if err := replace(link("rot", "R1", "E0", 1), 1); err != nil {
 		t.Fatal(err)
 	}
+	if err := replace(link("rot", "R1", "E0", 1), 1); err != nil {
+		t.Fatalf("the rotation again: %v", err)
+	}
+	if gone, _ := st.SupersededEvents("EAid"); len(gone) != 2 {
+		t.Fatalf("%d events kept as replaced, want 2", len(gone))
+	}
 	// Judged while E1 and E2 were held: each names a replaced event as its prior.
 	if err := put(link("ixn", "E2b", "E1", 2), 2); !errors.Is(err, ErrFollowsReplaced) {
 		t.Fatalf("an event after a replaced one, at the next place: %v", err)
@@ -121,6 +127,7 @@ func TestAConflictWrittenDownAfterARecoveryIsKeptOnlyWhenItIsOne(t *testing.T) {
 		{"an interaction at the rotation's place", link("ixn", "X1", "E0", 1), 1, false},
 		{"an interaction after a replaced one", link("ixn", "X2", "E1", 2), 2, false},
 		{"another interaction of the recovered log", link("ixn", "X3", "R1", 2), 2, true},
+		{"the rotation itself, held by now", link("rot", "R1", "E0", 1), 1, false},
 		{"another rotation at the rotation's place", link("rot", "X4", "E0", 1), 1, true},
 	} {
 		before, _ := st.ConflictingEvents("EAid")
