@@ -370,7 +370,7 @@ func (s *ServiceStore) KeepConflicting(aid string, sn int, said, rawB64, sig str
 }
 
 // ConflictingEvents are the events kept beside the ones held, in the order seen,
-// but for those a recovery rotation has settled (SupersedeEvents).
+// but for those a recovery rotation has settled (Supersede).
 func (s *ServiceStore) ConflictingEvents(aid string) ([]ConflictingEvent, error) {
 	rows, err := s.db.Query(`SELECT sequence_num, said, raw_b64, cesr_signature FROM conflicting_events WHERE aid=? AND settled_by='' ORDER BY sequence_num, received_at`, aid)
 	if err != nil {

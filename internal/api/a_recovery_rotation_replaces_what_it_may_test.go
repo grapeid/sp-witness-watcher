@@ -353,6 +353,26 @@ func TestALogThatCannotBeVerifiedIsNotReplaced(t *testing.T) {
 	w.tipIs(aid, 1, one.said, "after the refusal")
 }
 
+// Nor does one with an empty place and events after it, as an older version could
+// leave: the rotation is told the place is taken, and not to try again.
+func TestALogWithAnEmptyPlaceIsNotReplaced(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	aid, icp, a, b := anIdentity(t)
+	one := saying(t, aid, icp.said, 1, "one")
+	two := saying(t, aid, one.said, 2, "two")
+	three := saying(t, aid, two.said, 3, "three")
+	wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+	wantStatus(t, postEvent(t, w.router, aid, one.raw, a.priv), 200, "an interaction")
+	var parsed map[string]interface{}
+	json.Unmarshal(three.raw, &parsed)
+	if _, _, err := w.srv.Store.AcceptEvent(aid, 3, parsed, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	rot, _ := rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t))
+	placeIsTaken(t, postEvent(t, w.router, aid, rot, b.priv), "a rotation below an empty place")
+	w.tipIs(aid, 1, one.said, "after the refusal")
+}
+
 // A recovery rotation this witness refused before it could take one is kept as a
 // conflict. Sent again it is taken, and neither it nor an interaction of the
 // replaced end is served as a second history any more. A conflicting rotation

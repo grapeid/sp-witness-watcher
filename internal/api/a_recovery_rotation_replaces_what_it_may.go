@@ -35,8 +35,8 @@ func (l *eventLocks) of(aid string) *sync.Mutex {
 // replaces judges an event at a place this witness already holds another event
 // at, against the whole log held: ok when it is a recovery rotation that
 // replaces the interactions from its place on. tip and tipSAID are the end of
-// the log it was judged against. A log that is not held whole and verifiable
-// replaces nothing.
+// the log it was judged against. A log that is not held whole and verifiable,
+// or that has events past an empty place, replaces nothing.
 func (s *Server) replaces(aid string, raw []byte, sigs []string) (tip int, tipSAID string, ok bool) {
 	ev, err := keri.ParseEvent(raw)
 	if err != nil || ev.Ilk != "rot" || ev.Identifier != aid {
@@ -44,6 +44,9 @@ func (s *Server) replaces(aid string, raw []byte, sigs []string) (tip int, tipSA
 	}
 	tip, tipSAID, err = s.Store.UnbrokenTip(aid)
 	if err != nil || ev.SN == 0 || ev.SN > uint64(max(tip, 0)) {
+		return 0, "", false
+	}
+	if past, err := s.Store.HoldsPast(aid, tip); err != nil || past {
 		return 0, "", false
 	}
 	held, err := s.Store.PublishedLogBefore(aid, tip+1)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
 
 func link(ilk, said, prior string, sn int) map[string]interface{} {
@@ -74,5 +75,39 @@ func TestAnEventJudgedAgainstALogThatMovedIsNotStored(t *testing.T) {
 	log, err := st.UnbrokenLog("EAid")
 	if err != nil || len(log) != 3 {
 		t.Fatalf("%d events held (%v)", len(log), err)
+	}
+}
+
+// The digest at the replaced place is first seen when the rotation is, and the
+// dates of what it replaced are kept with it. An identity recovering from a theft
+// is no less established for it.
+func TestAReplacementIsDatedWhenItIsSeenAndKeepsTheHistoryItReplaced(t *testing.T) {
+	then := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	clock := then
+	Now = func() time.Time { return clock }
+	defer func() { Now = time.Now }()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for sn, ev := range []map[string]interface{}{link("icp", "E0", "", 0), link("ixn", "E1", "E0", 1)} {
+		if _, _, err := st.AcceptEvent("EAid", sn, ev, "cmF3", "sig"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock = then.Add(48 * time.Hour)
+	if _, err := st.Supersede("EAid", 1, link("rot", "R1", "E0", 1), "cmF3", "sig", 1, "E1", aReceipt); err != nil {
+		t.Fatal(err)
+	}
+	if _, at, ok, _ := st.Observation("EAid", 1); !ok || at != clock.Format(time.RFC3339) {
+		t.Fatalf("the rotation's digest is dated %s", at)
+	}
+	gone, _ := st.SupersededEvents("EAid")
+	if len(gone) != 1 || gone[0].ObservedAt != then.Format(time.RFC3339) || gone[0].ReceivedAt != then.Format(time.RFC3339) {
+		t.Fatalf("the replaced event's dates are not kept: %+v", gone)
+	}
+	if ok, err := st.Established("EAid"); err != nil || !ok {
+		t.Fatalf("an identity with two days of history counts as new after its recovery (%v)", err)
 	}
 }

@@ -89,8 +89,11 @@ replaced interactions. Its later events cannot be verified until the rotation
 arrives; they are answered `duplicate_sequence`, on which an Identity Agent sends
 the rotation.
 
-Two limits. A delegated rotation at a held place is refused: whether it may
-replace anything turns on the delegator's log, which is not read yet. A log this
+Two limits. A delegated rotation at a held place is refused, and kept and served
+as a conflict: whether it may replace anything turns on the delegator's log,
+which is not read yet. So a delegated identity cannot recover here from an
+interaction this witness holds, and a reader may take its recovery for a second
+history. A log this
 witness cannot verify whole, because it holds an event from before published
 bytes were kept or has an empty place, replaces nothing: the rotation is
 answered as a conflict.

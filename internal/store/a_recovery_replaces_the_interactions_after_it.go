@@ -113,6 +113,14 @@ func (s *ServiceStore) Supersede(aid string, seq int, event map[string]interface
 	return kelDigest, err
 }
 
+// HoldsPast says whether any event is held after place tip: with tip the
+// unbroken tip, whether there is an empty place with events after it.
+func (s *ServiceStore) HoldsPast(aid string, tip int) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(1) FROM kel_events WHERE aid=? AND sequence_num>?`, aid, tip).Scan(&n)
+	return n > 0, err
+}
+
 // settleConflicts marks the conflicts at or after seq that the rotation by
 // settles (see Supersede).
 func settleConflicts(ctx context.Context, c *sql.Conn, aid string, seq int, by string) error {
