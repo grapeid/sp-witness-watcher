@@ -80,3 +80,29 @@ func (s *Server) accept(aid string, seq int, event map[string]interface{}, raw [
 func (s *Server) receiptOver(said string) (witnessAID, signature string) {
 	return s.Identity.AID, s.Identity.CESRSignature([]byte(said))
 }
+
+// onAnotherBranch says whether an event that could not be verified is for a place
+// this witness holds another event at, and follows another event than the one
+// held before that place: it belongs to a log that parted from this one further
+// down, so it cannot be judged until the rotation where they part arrives. It
+// decides only how the refusal is worded: nothing is stored for such an event.
+func (s *Server) onAnotherBranch(aid string, raw []byte) bool {
+	ev, err := keri.ParseEvent(raw)
+	if err != nil || ev.SN == 0 {
+		return false
+	}
+	tip, _, err := s.Store.UnbrokenTip(aid)
+	if err != nil || ev.SN > uint64(max(tip, 0)) {
+		return false
+	}
+	held, err := s.Store.PublishedLogBefore(aid, int(ev.SN)+1)
+	if err != nil {
+		return false
+	}
+	at, err := keri.ParseEvent(held[ev.SN].Raw)
+	if err != nil {
+		return false
+	}
+	before, err := keri.ParseEvent(held[ev.SN-1].Raw)
+	return err == nil && at.SAID != ev.SAID && before.SAID != ev.PriorSAID
+}

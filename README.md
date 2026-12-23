@@ -51,7 +51,8 @@ them.
 Sequence numbers are read as KERI writes them, in hexadecimal. An event this
 witness already holds is answered with its receipt, so a controller can send
 from where it thinks the witness stopped; a different event at a held place is
-a conflict, unless it is a recovery rotation (below). An event that fills a place left empty recomputes every later
+a conflict, answered `409` with `"error": "duplicate_sequence"` as the core's own
+witness answers it, unless it is a recovery rotation (below). An event that fills a place left empty recomputes every later
 rolling digest.
 
 An event is accepted only if it is what it says it is: well formed, digesting
@@ -82,6 +83,11 @@ the key state notice and the digests follow the new log, and no digest is
 answered for a place past its end. A conflict the rotation settles (the rotation
 itself, refused earlier, or an interaction of the replaced end) stays stored
 and is no longer served.
+
+A log that went on after its recovery may reach a witness that still holds the
+replaced interactions. Its later events cannot be verified until the rotation
+arrives; they are answered `duplicate_sequence`, on which an Identity Agent sends
+the rotation.
 
 Two limits. A delegated rotation at a held place is refused: whether it may
 replace anything turns on the delegator's log, which is not read yet. A log this

@@ -249,6 +249,10 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 	// order.
 	verified, err := verifyControllerSignatures(rawEvent, offered, s.publishedLog(req.AID), s.tipOf(req.AID))
 	if err != nil {
+		if s.onAnotherBranch(req.AID, rawEvent) {
+			writePlaceTaken(w, "this witness holds another event at that place, and the one before it is not the one this event follows")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -312,7 +316,7 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 		// retired key signed: that is no second history and is not kept or served
 		// as one (keripy does not call it duplicity either).
 		if msg, merr := signedMessage(rawEvent, verified); merr == nil && s.retiredByHeldRecovery(req.AID, seq, msg) {
-			writeErr(w, http.StatusConflict, "this place holds a recovery rotation that replaces this event")
+			writePlaceTaken(w, "this place holds a recovery rotation that replaces this event")
 			return
 		}
 		// Kept as published, beside the first, so this service can hand over both.
@@ -322,7 +326,7 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, kerr.Error())
 			return
 		}
-		writeErr(w, http.StatusConflict, err.Error())
+		writePlaceTaken(w, err.Error())
 		return
 	}
 	if err != nil {
@@ -587,6 +591,18 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+// placeTaken is what an Identity Agent reads as "this witness holds another event
+// there": the core's own witness answers with the same word. On it, and on
+// nothing else, the core looks for a recovery rotation of its log that this
+// witness has not seen and sends it.
+const placeTaken = "duplicate_sequence"
+
+func writePlaceTaken(w http.ResponseWriter, reason string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	json.NewEncoder(w).Encode(map[string]string{"error": placeTaken, "reason": reason})
 }
 
 type ipLimiter struct {

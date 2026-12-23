@@ -120,6 +120,19 @@ func (w *aKeptWitness) receiptIn(rec *httptest.ResponseRecorder, e madeEvent, wh
 	}
 }
 
+// placeIsTaken requires the answer an Identity Agent reads as "this witness holds
+// another event there" (the core's witnessRefusal): it looks for that word only.
+func placeIsTaken(t *testing.T, rec *httptest.ResponseRecorder, what string) {
+	t.Helper()
+	wantStatus(t, rec, 409, what)
+	var out struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Error != "duplicate_sequence" {
+		t.Fatalf("%s: not answered as a place taken: %s", what, rec.Body)
+	}
+}
+
 // Whoever has an identity's current key can sign interactions; its owner takes
 // it back with a rotation, by the keys committed to, straight after the newest
 // establishment event. The witness takes and receipts that rotation, though it
@@ -210,8 +223,8 @@ func TestARecoveryRotationReplacesTheInteractionsHeldFromItsPlace(t *testing.T) 
 
 	// Sent again, each is answered as before and nothing moves.
 	w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "the rotation sent again")
-	wantStatus(t, postEvent(t, w.router, aid, two.raw, a.priv), 409, "the first replaced event sent again")
-	wantStatus(t, postEvent(t, w.router, aid, three.raw, a.priv), 400, "the second replaced event sent again")
+	placeIsTaken(t, postEvent(t, w.router, aid, two.raw, a.priv), "the first replaced event sent again")
+	wantStatus(t, postEvent(t, w.router, aid, three.raw, a.priv), 400, "the second replaced event, past the end of the log")
 	check("after everything was sent again")
 
 	// The log goes on from the rotation, by its key only.
@@ -269,7 +282,7 @@ func TestNothingElseReplacesWhatIsHeld(t *testing.T) {
 		{"an interaction at a rotation's place", "rotated at 1", one, a, 409},
 		{"a rotation by the current key", "interactions only", rot, a, 400},
 		{"a rotation to a key not committed to", "interactions only", made(rotate(t, aid, icp.said, 1, []keyPair{stranger}, c)), stranger, 400},
-		{"a rotation that follows another event", "interactions only", made(rotate(t, aid, one.said, 1, []keyPair{b}, c)), b, 400},
+		{"a rotation that follows another event", "interactions only", made(rotate(t, aid, one.said, 1, []keyPair{b}, c)), b, 409},
 		{"a rotation at the inception's place", "interactions only", icp, stranger, 400},
 	} {
 		t.Run(x.name, func(t *testing.T) {
@@ -280,6 +293,9 @@ func TestNothingElseReplacesWhatIsHeld(t *testing.T) {
 			before := getLog(t, w.router, aid).KEL
 			rec := postEvent(t, w.router, aid, x.event.raw, x.by.priv)
 			wantStatus(t, rec, x.code, x.name)
+			if x.code == 409 {
+				placeIsTaken(t, rec, x.name)
+			}
 			if strings.Contains(rec.Body.String(), w.srv.Identity.CESRSignature([]byte(x.event.said))) {
 				t.Fatal("the refusal carries a receipt")
 			}
@@ -482,6 +498,36 @@ func TestARecoveryBringsWitnessesThatDisagreedToOneLog(t *testing.T) {
 			t.Fatalf("the interaction it had receipted is not kept: %+v", gone)
 		}
 	}
+}
+
+// A log that went on after its recovery reaches a witness that still holds the
+// replaced interactions. An Identity Agent sends the event at the witness's tip
+// first, and goes back to the rotation only if it is told the place is taken.
+// The later events are answered so, nothing is kept of them, and once the
+// rotation is taken they follow.
+func TestALaterEventOfARecoveredLogIsToldThePlaceIsTaken(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	aid, icp, a, b := anIdentity(t)
+	one := saying(t, aid, icp.said, 1, "one")
+	two := saying(t, aid, one.said, 2, "two")
+	three := saying(t, aid, two.said, 3, "three")
+	for _, e := range []madeEvent{icp, one, two, three} {
+		wantStatus(t, postEvent(t, w.router, aid, e.raw, a.priv), 200, "the log")
+	}
+	rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+	two2 := saying(t, aid, rot.said, 2, "two after the recovery")
+	three2 := saying(t, aid, two2.said, 3, "three after the recovery")
+	for _, e := range []madeEvent{three2, two2} {
+		placeIsTaken(t, postEvent(t, w.router, aid, e.raw, b.priv), "an event after a rotation not seen")
+	}
+	if log := getLog(t, w.router, aid); len(log.Conflicting) != 0 {
+		t.Fatalf("an event that could not be verified was kept: %v", log.Conflicting)
+	}
+	w.tipIs(aid, 3, three.said, "before the rotation")
+	for _, e := range []madeEvent{rot, two2, three2} {
+		w.receiptIn(postEvent(t, w.router, aid, e.raw, b.priv), e, "the recovered log")
+	}
+	w.tipIs(aid, 3, three2.said, "after the recovered log")
 }
 
 // Many rotations and interactions arriving together leave one history: one of the
