@@ -15,6 +15,11 @@ import (
 // else at: a second history.
 var ErrConflict = fmt.Errorf("conflicting event")
 
+// ErrLogMoved is an event judged against a log that is no longer the one held:
+// a recovery rotation was taken in between. Nothing is written; judged again, it
+// gets its answer.
+var ErrLogMoved = errors.New("the log held here changed while this event was judged; send it again")
+
 // immediately runs fn in one transaction that takes the write lock at once,
 // so what it reads is what it writes over: nothing else writes between.
 func (s *ServiceStore) immediately(fn func(ctx context.Context, c *sql.Conn) error) error {
@@ -61,6 +66,11 @@ func eventsIn(ctx context.Context, c *sql.Conn, aid string) ([]map[string]interf
 // what is held: duplicate is true and nothing is written. Something else at
 // that place is a conflict, recorded as one. An event that fills a place left
 // empty moves every later rolling digest, so each is recomputed.
+//
+// The event was verified against the log below its place before this was called.
+// A recovery rotation can replace the end of that log in between, so an event
+// that names a replaced event as its prior is refused as ErrLogMoved: its prior
+// commits to the whole log below it, so this is the only way that log changes.
 func (s *ServiceStore) AcceptEvent(aid string, seq int, event map[string]interface{}, rawB64, sig string) (kelDigest string, duplicate bool, err error) {
 	said, _ := event["d"].(string)
 	var existing, theirs string
@@ -80,6 +90,14 @@ func (s *ServiceStore) AcceptEvent(aid string, seq int, event map[string]interfa
 			_ = c.QueryRowContext(ctx, `SELECT event_digest FROM kel_events WHERE aid=? AND sequence_num=?`, aid, seq).Scan(&existing)
 			theirs, _ = digest.KelDigestAtSeq(append(withoutSeq(held, seq), event), seq)
 			return fmt.Errorf("%w at seq %d", ErrConflict, seq)
+		}
+		prior, _ := event["p"].(string)
+		var replaced int
+		if err := c.QueryRowContext(ctx, `SELECT COUNT(1) FROM superseded_events WHERE aid=? AND said=?`, aid, prior).Scan(&replaced); err != nil {
+			return err
+		}
+		if replaced > 0 {
+			return ErrLogMoved
 		}
 		all := append(held, event)
 		b, _ := json.Marshal(event)

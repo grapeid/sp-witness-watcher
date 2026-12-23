@@ -204,19 +204,3 @@ func TestAnInteractionTheRetiredKeySignsAtARecoveryRotationsPlaceIsNotKeptAsACon
 		t.Fatalf("a real second history is not kept and flagged from its place: %v", log.Conflicting)
 	}
 }
-
-// The other order: the retired key's interaction was seen first and the recovery
-// rotation then arrives at its place. The first-seen event is never rewritten,
-// so the recovery is kept beside it, as published, for an agent to judge.
-func TestARecoveryRotationAfterTheRetiredKeysInteractionIsKeptBesideIt(t *testing.T) {
-	router, aid, a, b, _, said1 := recoveryWorld(t)
-	thief, _ := keri.BuildInteraction(keri.InteractionInput{Prefix: aid, PriorSAID: said1, SN: 2})
-	wantStatus(t, postEvent(t, router, aid, thief, a.priv), 200, "the retired key's interaction, first")
-	rot, _ := keri.BuildRotation(keri.RotationInput{Prefix: aid, PriorSAID: said1, SN: 2, Keys: pubs(b), NextDigests: digs(newKeyPair(t))})
-	wantStatus(t, postEvent(t, router, aid, rot, b.priv), 409, "the recovery rotation at the held place")
-	var log rivalsServed
-	getJSON(t, router, "/witness/kel/"+aid, &log)
-	if len(log.Conflicting) != 1 {
-		t.Fatalf("the recovery rotation is not kept beside the held event: %v", log.Conflicting)
-	}
-}

@@ -1,0 +1,512 @@
+package api
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/LF-Decentralized-Trust-labs/identity-bot/identity-agent-core/witnessproto"
+	keri "github.com/grapeid/keri-go"
+	"github.com/grapeid/sp-common/sign"
+
+	"github.com/grapeid/sp-witness-watcher/internal/store"
+)
+
+// aKeptWitness is a witness whose store and identity are on disk, so it can be
+// stopped and started again.
+type aKeptWitness struct {
+	t      *testing.T
+	dir    string
+	srv    *Server
+	router http.Handler
+}
+
+func startWitness(t *testing.T, dir string) *aKeptWitness {
+	t.Helper()
+	w := &aKeptWitness{t: t, dir: dir}
+	w.start()
+	t.Cleanup(func() { w.srv.Store.Close() })
+	return w
+}
+
+func (w *aKeptWitness) start() {
+	w.t.Helper()
+	st, err := store.Open(filepath.Join(w.dir, "db"))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	id, err := sign.LoadOrCreateIdentity(filepath.Join(w.dir, "id", "service_identity.json"))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.srv = New(st, id)
+	w.router = w.srv.Router()
+}
+
+func (w *aKeptWitness) restart() {
+	w.t.Helper()
+	if err := w.srv.Store.Close(); err != nil {
+		w.t.Fatal(err)
+	}
+	w.start()
+}
+
+// tipIs asks for the signed tip and requires it to be sn and said.
+func (w *aKeptWitness) tipIs(aid string, sn int, said, when string) {
+	w.t.Helper()
+	var tip struct {
+		SN   int    `json:"sn"`
+		SAID string `json:"said"`
+	}
+	getJSON(w.t, w.router, "/witness/kel/"+aid+"/tip?nonce=n", &tip)
+	if tip.SN != sn || tip.SAID != said {
+		w.t.Fatalf("%s: the tip is %d %s, want %d %s", when, tip.SN, tip.SAID, sn, said)
+	}
+}
+
+// madeEvent is an event and its identifier.
+type madeEvent struct {
+	raw  []byte
+	said string
+}
+
+func made(raw []byte, said string) madeEvent { return madeEvent{raw, said} }
+
+// saying is an interaction that carries what, so two at one place differ.
+func saying(t *testing.T, aid, prior string, sn int, what string) madeEvent {
+	t.Helper()
+	raw, err := keri.BuildInteraction(keri.InteractionInput{Prefix: aid, PriorSAID: prior, SN: sn,
+		Data: []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"d":%q}`, what))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, _ := keri.ParseEvent(raw)
+	return madeEvent{raw, ev.SAID}
+}
+
+// anIdentity is an inception by key a that commits to key b.
+func anIdentity(t *testing.T) (aid string, icp madeEvent, a, b keyPair) {
+	t.Helper()
+	a, b = newKeyPair(t), newKeyPair(t)
+	raw, err := keri.BuildInception(keri.InceptionInput{Keys: pubs(a), NextDigests: digs(b), Derivation: "self-addressing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, _ := keri.ParseEvent(raw)
+	return ev.Identifier, madeEvent{raw, ev.SAID}, a, b
+}
+
+// receiptIn requires an answer to be this witness's receipt of the event.
+func (w *aKeptWitness) receiptIn(rec *httptest.ResponseRecorder, e madeEvent, what string) {
+	w.t.Helper()
+	wantStatus(w.t, rec, 200, what)
+	var out struct {
+		Witness string `json:"witness_aid"`
+		Sig     string `json:"cesr_signature"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := witnessproto.VerifyEventReceipt(out.Witness, e.raw, e.said, out.Sig, nil); err != nil || out.Witness != w.srv.Identity.AID {
+		w.t.Fatalf("%s: not this witness's receipt: %v", what, err)
+	}
+}
+
+// Whoever has an identity's current key can sign interactions; its owner takes
+// it back with a rotation, by the keys committed to, straight after the newest
+// establishment event. The witness takes and receipts that rotation, though it
+// holds interactions there and after, and everything it answers follows it. What
+// was replaced stays kept, with the receipts given for it, across restarts.
+//
+// Fails when the rotation is answered as a conflict, as it was.
+func TestARecoveryRotationReplacesTheInteractionsHeldFromItsPlace(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	aid, icp, a, b := anIdentity(t)
+	next := newKeyPair(t)
+	one := saying(t, aid, icp.said, 1, "one")
+	two := saying(t, aid, one.said, 2, "two")
+	three := saying(t, aid, two.said, 3, "three")
+	digests := map[string]string{}
+	for i, e := range []madeEvent{icp, one, two, three} {
+		w.receiptIn(postEvent(t, w.router, aid, e.raw, a.priv), e, fmt.Sprintf("event %d", i))
+		d, _, _, _ := w.srv.Store.Observation(aid, i)
+		digests[e.said] = d
+	}
+	w.restart()
+
+	rot := made(rotate(t, aid, one.said, 2, []keyPair{b}, next))
+	w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "the recovery rotation")
+
+	check := func(when string) {
+		t.Helper()
+		w.tipIs(aid, 2, rot.said, when)
+		ks := stated(t, askKeyState(t, w.router, "/witness/ksn/"+aid, icp.raw), w.srv.Identity.AID, aid)
+		if ks.SN != 2 || ks.SAID != rot.said {
+			t.Fatalf("%s: the key state is stated as %d %s", when, ks.SN, ks.SAID)
+		}
+		log := getLog(t, w.router, aid)
+		if len(log.KEL) != 3 || len(log.Conflicting) != 0 {
+			t.Fatalf("%s: %d events and %d conflicts served", when, len(log.KEL), len(log.Conflicting))
+		}
+		var msgs [][]byte
+		for i, want := range []madeEvent{icp, one, rot} {
+			if !bytes.Equal(decodeB64(t, log.KEL[i]["raw_bytes_b64"]), want.raw) {
+				t.Fatalf("%s: event %d is not served as published", when, i)
+			}
+			checkReceipt(t, w.srv, log.KEL[i]["witness_receipts"], want.raw, want.said, when)
+			signed, err := signedMessage(want.raw, []string{log.KEL[i]["cesr_signature"].(string)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			msgs = append(msgs, signed)
+		}
+		if _, err := keri.ValidateSignedKEL(msgs); err != nil {
+			t.Fatalf("%s: the served log does not verify: %v", when, err)
+		}
+
+		// The watcher's answers: the replaced end is not testified to any more.
+		for seq, held := range map[int]bool{1: true, 2: true, 3: false} {
+			d, _, ok, err := w.srv.Store.Observation(aid, seq)
+			if err != nil || ok != held {
+				t.Fatalf("%s: a digest at %d is held: %v, want %v (%v)", when, seq, ok, held, err)
+			}
+			if (seq == 1) != (d == digests[one.said]) || d == digests[two.said] {
+				t.Fatalf("%s: the digest at %d is %s", when, seq, d)
+			}
+			if rivalFlagAt(t, w.router, aid, fmt.Sprint(seq)) {
+				t.Fatalf("%s: a rival is reported at %d", when, seq)
+			}
+		}
+
+		// The evidence.
+		gone, err := w.srv.Store.SupersededEvents(aid)
+		if err != nil || len(gone) != 2 {
+			t.Fatalf("%s: %d replaced events kept (%v)", when, len(gone), err)
+		}
+		for i, want := range []madeEvent{two, three} {
+			g := gone[i]
+			raw, _ := base64.StdEncoding.DecodeString(g.RawB64)
+			if !bytes.Equal(raw, want.raw) || g.SAID != want.said || g.SequenceNum != 2+i ||
+				g.SupersededBy != rot.said || g.CesrSignature == "" || g.EventDigest != digests[want.said] ||
+				g.ReceivedAt == "" || g.ObservedAt == "" || g.SupersededAt == "" {
+				t.Fatalf("%s: the replaced event is not kept as it was held: %+v", when, g)
+			}
+			if err := witnessproto.VerifyEventReceipt(g.WitnessAID, want.raw, want.said, g.WitnessReceipt, nil); err != nil {
+				t.Fatalf("%s: the receipt given for the replaced event does not verify: %v", when, err)
+			}
+		}
+	}
+	check("after the rotation")
+	w.restart()
+	check("after a restart")
+
+	// Sent again, each is answered as before and nothing moves.
+	w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "the rotation sent again")
+	wantStatus(t, postEvent(t, w.router, aid, two.raw, a.priv), 409, "the first replaced event sent again")
+	wantStatus(t, postEvent(t, w.router, aid, three.raw, a.priv), 400, "the second replaced event sent again")
+	check("after everything was sent again")
+
+	// The log goes on from the rotation, by its key only.
+	four := saying(t, aid, rot.said, 3, "four")
+	wantStatus(t, postEvent(t, w.router, aid, four.raw, a.priv), 400, "an interaction by the retired key")
+	w.receiptIn(postEvent(t, w.router, aid, four.raw, b.priv), four, "the interaction after the rotation")
+	w.tipIs(aid, 3, four.said, "after the log went on")
+
+	// And again, from the next establishment event.
+	rot3 := made(rotate(t, aid, rot.said, 3, []keyPair{next}, newKeyPair(t)))
+	w.receiptIn(postEvent(t, w.router, aid, rot3.raw, next.priv), rot3, "a second recovery")
+	w.tipIs(aid, 3, rot3.said, "after the second recovery")
+	if gone, _ := w.srv.Store.SupersededEvents(aid); len(gone) != 3 {
+		t.Fatalf("%d replaced events kept after the second recovery", len(gone))
+	}
+}
+
+// Only an interaction can be replaced, only by a rotation, and only one after the
+// newest establishment event. In every case below the witness receipts nothing,
+// and its log, its digests and its record of replaced events do not change.
+func TestNothingElseReplacesWhatIsHeld(t *testing.T) {
+	aid, icp, a, b := anIdentity(t)
+	c := newKeyPair(t)
+	one := saying(t, aid, icp.said, 1, "one")
+	two := saying(t, aid, one.said, 2, "two")
+	rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, c)) // instead of one
+	after := saying(t, aid, rot.said, 2, "after")
+	late := made(rotate(t, aid, two.said, 3, []keyPair{b}, c))
+	afterLate := saying(t, aid, late.said, 4, "after")
+	stranger := newKeyPair(t)
+
+	type sent struct {
+		madeEvent
+		by keyPair
+	}
+	history := map[string][]sent{
+		"rotated at 1":              {{icp, a}, {rot, b}},
+		"rotated at 1 and went on":  {{icp, a}, {rot, b}, {after, b}},
+		"interactions only":         {{icp, a}, {one, a}, {two, a}},
+		"rotated at 3 and went on":  {{icp, a}, {one, a}, {two, a}, {late, b}, {afterLate, b}},
+		"rotated at 3, and no more": {{icp, a}, {one, a}, {two, a}, {late, b}},
+	}
+	for _, x := range []struct {
+		name, holds string
+		event       madeEvent
+		by          keyPair
+		code        int
+	}{
+		{"another rotation at the rotation's place", "rotated at 1", made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t))), b, 409},
+		{"another rotation there, with an interaction after it", "rotated at 1 and went on", made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t))), b, 409},
+		{"a rotation below a later rotation", "rotated at 3 and went on", rot, b, 409},
+		{"a rotation below a later rotation that is the newest event", "rotated at 3, and no more", made(rotate(t, aid, one.said, 2, []keyPair{b}, c)), b, 409},
+		{"another rotation at the later rotation's place", "rotated at 3 and went on", made(rotate(t, aid, two.said, 3, []keyPair{b}, newKeyPair(t))), b, 409},
+		{"an interaction at an interaction's place", "interactions only", saying(t, aid, icp.said, 1, "other"), a, 409},
+		{"an interaction at a rotation's place", "rotated at 1", one, a, 409},
+		{"a rotation by the current key", "interactions only", rot, a, 400},
+		{"a rotation to a key not committed to", "interactions only", made(rotate(t, aid, icp.said, 1, []keyPair{stranger}, c)), stranger, 400},
+		{"a rotation that follows another event", "interactions only", made(rotate(t, aid, one.said, 1, []keyPair{b}, c)), b, 400},
+		{"a rotation at the inception's place", "interactions only", icp, stranger, 400},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			w := startWitness(t, t.TempDir())
+			for i, e := range history[x.holds] {
+				wantStatus(t, postEvent(t, w.router, aid, e.raw, e.by.priv), 200, fmt.Sprintf("event %d", i))
+			}
+			before := getLog(t, w.router, aid).KEL
+			rec := postEvent(t, w.router, aid, x.event.raw, x.by.priv)
+			wantStatus(t, rec, x.code, x.name)
+			if strings.Contains(rec.Body.String(), w.srv.Identity.CESRSignature([]byte(x.event.said))) {
+				t.Fatal("the refusal carries a receipt")
+			}
+			w.restart()
+			was, _ := json.Marshal(before)
+			is, _ := json.Marshal(getLog(t, w.router, aid).KEL)
+			if !bytes.Equal(was, is) {
+				t.Fatalf("the log held changed:\n%s\n%s", was, is)
+			}
+			if gone, _ := w.srv.Store.SupersededEvents(aid); len(gone) != 0 {
+				t.Fatalf("%d events were replaced", len(gone))
+			}
+		})
+	}
+}
+
+// A delegated rotation at a held place is refused, as keri-go's Admit refuses it:
+// whether it may replace anything turns on the delegator's log.
+func TestADelegatedRotationAtAHeldPlaceIsRefused(t *testing.T) {
+	router, _ := hexWorld(t)
+	cur, next := newKeyPair(t), newKeyPair(t)
+	delegator, _ := incept(t, router, "1", newKeyPair(t))
+	dip, err := keri.BuildDelegatedInception(keri.DelegationInput{Delegator: delegator, Keys: pubs(cur), NextDigests: digs(next)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, _ := keri.ParseEvent(dip)
+	aid := ev.Identifier
+	wantStatus(t, postEvent(t, router, aid, dip, cur.priv), 200, "the delegated inception")
+	wantStatus(t, postEvent(t, router, aid, saying(t, aid, ev.SAID, 1, "one").raw, cur.priv), 200, "an interaction")
+	drt, err := keri.BuildDelegatedRotation(keri.DelegationInput{Prefix: aid, PriorSAID: ev.SAID, SN: 1,
+		Keys: pubs(next), NextDigests: digs(newKeyPair(t))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, postEvent(t, router, aid, drt, next.priv), 409, "a delegated rotation at the interaction's place")
+	plain, _ := rotate(t, aid, ev.SAID, 1, []keyPair{next}, newKeyPair(t))
+	wantStatus(t, postEvent(t, router, aid, plain, next.priv), 400, "a plain rotation of a delegated identity")
+}
+
+// A log this witness cannot verify whole replaces nothing: here an event held
+// from before the published bytes were kept.
+func TestALogThatCannotBeVerifiedIsNotReplaced(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	aid, icp, a, b := anIdentity(t)
+	wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+	one := saying(t, aid, icp.said, 1, "one")
+	var parsed map[string]interface{}
+	json.Unmarshal(one.raw, &parsed)
+	if _, _, err := w.srv.Store.AcceptEvent(aid, 1, parsed, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	rot, _ := rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t))
+	wantStatus(t, postEvent(t, w.router, aid, rot, b.priv), 409, "a rotation over an event that cannot be verified")
+	w.tipIs(aid, 1, one.said, "after the refusal")
+}
+
+// A recovery rotation this witness refused before it could take one is kept as a
+// conflict. Sent again it is taken, and neither it nor an interaction of the
+// replaced end is served as a second history any more. A conflicting rotation
+// still is: two rotations at one place are two histories.
+func TestARecoverySettlesTheConflictsItReplacesAndNoOthers(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	aid, icp, a, b := anIdentity(t)
+	one, other := saying(t, aid, icp.said, 1, "one"), saying(t, aid, icp.said, 1, "other")
+	wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+	wantStatus(t, postEvent(t, w.router, aid, one.raw, a.priv), 200, "an interaction")
+	wantStatus(t, postEvent(t, w.router, aid, other.raw, a.priv), 409, "another at its place")
+	rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+	if err := w.srv.Store.KeepConflicting(aid, 1, rot.said, base64.StdEncoding.EncodeToString(rot.raw),
+		cesrSig(ed25519.Sign(b.priv, rot.raw))); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(getLog(t, w.router, aid).Conflicting); n != 2 || !rivalFlagAt(t, w.router, aid, "1") {
+		t.Fatalf("%d conflicts served before the recovery", n)
+	}
+	w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "the rotation sent again")
+	if n := len(getLog(t, w.router, aid).Conflicting); n != 0 || rivalFlagAt(t, w.router, aid, "1") {
+		t.Fatalf("%d conflicts served after the recovery", n)
+	}
+
+	second := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+	wantStatus(t, postEvent(t, w.router, aid, second.raw, b.priv), 409, "a second rotation at the place")
+	w.restart()
+	log := getLog(t, w.router, aid)
+	if len(log.Conflicting) != 1 || log.Conflicting[0]["said"] != second.said || !rivalFlagAt(t, w.router, aid, "1") {
+		t.Fatalf("the second rotation is not served as a second history: %v", log.Conflicting)
+	}
+}
+
+// Two holders of one key sign different interactions at one place, and each
+// races to three witnesses of which two must receipt. A rotation follows one of
+// the two. Whatever order each witness sees, and restarted between any two
+// events, at most one interaction has two receipts, and the rotation has two
+// exactly where the interaction it follows does. A rotation straight after the
+// newest establishment event is then taken by the witnesses that hold
+// interactions only, and refused by those that receipted the first rotation.
+func TestTwoInteractionsRacingToThreeWitnessesLeaveOneHistory(t *testing.T) {
+	aid, icp, a, b := anIdentity(t)
+	before := saying(t, aid, icp.said, 1, "before")
+	left, right := saying(t, aid, before.said, 2, "left"), saying(t, aid, before.said, 2, "right")
+	follows := made(rotate(t, aid, left.said, 3, []keyPair{b}, newKeyPair(t)))
+	recovery := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+	for order := 0; order < 8; order++ {
+		t.Run(fmt.Sprintf("order %03b", order), func(t *testing.T) {
+			got := map[string]int{}
+			var witnesses []*aKeptWitness
+			for i := 0; i < 3; i++ {
+				w := startWitness(t, t.TempDir())
+				witnesses = append(witnesses, w)
+				send := func(e madeEvent, by keyPair) bool {
+					rec := postEvent(t, w.router, aid, e.raw, by.priv)
+					w.restart()
+					return rec.Code == http.StatusOK
+				}
+				if !send(icp, a) || !send(before, a) {
+					t.Fatal("the log before the race was refused")
+				}
+				race := []madeEvent{left, right}
+				if order>>i&1 == 1 {
+					race[0], race[1] = right, left
+				}
+				receipted := map[string]bool{}
+				for round := 0; round < 2; round++ { // sent again, nothing changes
+					for _, e := range race {
+						ok := send(e, a)
+						if round == 1 && ok != receipted[e.said] {
+							t.Fatalf("witness %d answered an event differently the second time", i)
+						}
+						receipted[e.said] = ok
+					}
+					ok := send(follows, b)
+					if round == 1 && ok != receipted[follows.said] {
+						t.Fatalf("witness %d answered the rotation differently the second time", i)
+					}
+					receipted[follows.said] = ok
+				}
+				for said, ok := range receipted {
+					if ok {
+						got[said]++
+					}
+				}
+			}
+			l, r := got[left.said] >= 2, got[right.said] >= 2
+			if l == r || (got[follows.said] >= 2) != l {
+				t.Fatalf("receipts: left %d, right %d, the rotation %d", got[left.said], got[right.said], got[follows.said])
+			}
+			// The recovery replaces interactions; it does not replace the rotation.
+			for i, w := range witnesses {
+				tookRotation := order>>i&1 == 0
+				rec := postEvent(t, w.router, aid, recovery.raw, b.priv)
+				if tookRotation {
+					wantStatus(t, rec, 409, "a recovery below a rotation held")
+					w.tipIs(aid, 3, follows.said, "after the recovery was refused")
+				} else {
+					w.receiptIn(rec, recovery, "the recovery")
+					w.tipIs(aid, 1, recovery.said, "after the recovery")
+				}
+			}
+		})
+	}
+}
+
+// Witnesses that took different interactions at one place agree again once the
+// owner's recovery rotation reaches them, and each keeps what it had receipted.
+func TestARecoveryBringsWitnessesThatDisagreedToOneLog(t *testing.T) {
+	aid, icp, a, b := anIdentity(t)
+	left, right := saying(t, aid, icp.said, 1, "left"), saying(t, aid, icp.said, 1, "right")
+	recovery := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+	for _, took := range []madeEvent{left, right, left} {
+		w := startWitness(t, t.TempDir())
+		wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+		wantStatus(t, postEvent(t, w.router, aid, took.raw, a.priv), 200, "the interaction it saw first")
+		w.receiptIn(postEvent(t, w.router, aid, recovery.raw, b.priv), recovery, "the recovery")
+		w.restart()
+		w.tipIs(aid, 1, recovery.said, "after the recovery")
+		if gone, _ := w.srv.Store.SupersededEvents(aid); len(gone) != 1 || gone[0].SAID != took.said {
+			t.Fatalf("the interaction it had receipted is not kept: %+v", gone)
+		}
+	}
+}
+
+// Many rotations and interactions arriving together leave one history: one of the
+// rotations is receipted and no other, and the log held verifies from its start.
+func TestRotationsArrivingTogetherLeaveOneReceipted(t *testing.T) {
+	aid, icp, a, b := anIdentity(t)
+	one := saying(t, aid, icp.said, 1, "one")
+	two := saying(t, aid, one.said, 2, "two")
+	three := saying(t, aid, two.said, 3, "three")
+	for round := 0; round < 10; round++ {
+		w := startWitness(t, t.TempDir())
+		for _, e := range []madeEvent{icp, one, two} {
+			wantStatus(t, postEvent(t, w.router, aid, e.raw, a.priv), 200, "the log")
+		}
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		rotations := 0
+		post := func(e madeEvent, by keyPair, rotation bool) {
+			defer wg.Done()
+			rec := postEvent(t, w.router, aid, e.raw, by.priv)
+			if rec.Code == http.StatusOK && rotation {
+				mu.Lock()
+				rotations++
+				mu.Unlock()
+			}
+		}
+		for i := 0; i < 6; i++ {
+			wg.Add(2)
+			prior, sn := icp.said, 1
+			if i%2 == 1 {
+				prior, sn = one.said, 2
+			}
+			go post(made(rotate(t, aid, prior, sn, []keyPair{b}, newKeyPair(t))), b, true)
+			go post(three, a, false)
+		}
+		wg.Wait()
+		if rotations != 1 {
+			t.Fatalf("%d rotations from one establishment event were receipted", rotations)
+		}
+		tip, _, _ := w.srv.Store.UnbrokenTip(aid)
+		held, err := w.srv.Store.PublishedLogBefore(aid, tip+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		log, err := keri.ValidateSignedKEL(messagesOf(held))
+		if err != nil || log.State().Ilk() != "rot" {
+			t.Fatalf("the log left does not verify, or does not end at the rotation: %v", err)
+		}
+	}
+}

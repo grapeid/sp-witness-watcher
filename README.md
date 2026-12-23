@@ -51,7 +51,7 @@ them.
 Sequence numbers are read as KERI writes them, in hexadecimal. An event this
 witness already holds is answered with its receipt, so a controller can send
 from where it thinks the witness stopped; a different event at a held place is
-a conflict. An event that fills a place left empty recomputes every later
+a conflict, unless it is a recovery rotation (below). An event that fills a place left empty recomputes every later
 rolling digest.
 
 An event is accepted only if it is what it says it is: well formed, digesting
@@ -63,6 +63,31 @@ whose predecessor has not arrived is held back (at most 64 per identity, for at
 most 24 hours) and taken up, checked again, once the predecessor arrives. An
 event filling a place left empty must be the one the event held after it names
 as its prior; one that is not is held back and the disagreement recorded.
+
+### Recovery rotations
+
+A rotation signed by the keys the newest establishment event committed to may
+take a place that holds an interaction after that event. It replaces the
+interactions from its place to the end of the log and is receipted: this is how
+an identity's owner takes it back from whoever has its current key (KERI's
+superseding recovery). Nothing else is replaced: an interaction never replaces
+an event, and a rotation never replaces a rotation, so a second one at a place is
+a conflict. The judge is keri-go's `Admit`, against the whole log held, as in the
+Identity Agent core's own witness.
+
+The replaced events are moved to the table `superseded_events` in the same
+transaction and never deleted: each as published and signed, with this
+witness's receipt for it, its digest and its dates. They are not served. The tip,
+the key state notice and the digests follow the new log, and no digest is
+answered for a place past its end. A conflict the rotation settles (the rotation
+itself, refused earlier, or an interaction of the replaced end) stays stored
+and is no longer served.
+
+Two limits. A delegated rotation at a held place is refused: whether it may
+replace anything turns on the delegator's log, which is not read yet. A log this
+witness cannot verify whole, because it holds an event from before published
+bytes were kept or has an empty place, replaces nothing: the rotation is
+answered as a conflict.
 
 ### Repairing events stored before sequence numbers were read as hex
 
@@ -125,7 +150,7 @@ a delegated inception is not. Write and read paths are rate limited per client I
 `GET /witness/kel/{aid}` serves each held event with its bytes and every signature
 (`cesr_signature`, the first, and `cesr_signatures`), and `conflicting`: a validly
 signed event at a place that already holds another, kept as published beside the
-first, which is never rewritten. An event a held recovery rotation replaces (an
+first, which stays where it is. An event a held recovery rotation replaces (an
 interaction the retired key signed at the rotation's place) is not a second
 history and is not kept or served as one.
 
@@ -133,8 +158,9 @@ history and is not kept or served as one.
 (`witnessproto.DigestStatementWithRival`), with `rival_at_or_below` set when a
 conflicting event is held at or below the place asked about, so a client whose
 digest matches is still told to fetch the log. `first_seen_at` dates the first
-digest held at that place; a digest served later can be recomputed from what is
-held, so it is a date for the first sighting and not a history of the digest.
+digest held at that place, or the recovery rotation's where one replaced it; a
+digest served later can be recomputed from what is held, so it is a date for the
+first sighting and not a history of the digest.
 
 `GET /witness/ksn/{aid}` and `GET /witness/loc/{key}` are built and signed by
 identity-bot's `witnessproto` (`SignedKeyStateNotice`, `SignedWitnessLocation`),
