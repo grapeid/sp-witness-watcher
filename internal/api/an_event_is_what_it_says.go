@@ -27,6 +27,10 @@ var errNoPredecessor = errors.New("this witness does not hold the event before t
 // names another event as its prior: a second history at that place.
 var errNextDisagrees = errors.New("the event held after this place names another event before it")
 
+// errAnotherPrior is an event that names another event as its prior than the one
+// held before its place.
+var errAnotherPrior = errors.New("the event does not follow the event held before it")
+
 func eventBelongsHere(raw []byte, held []map[string]interface{}) error {
 	if err := keri.ValidateEvent(raw); err != nil {
 		return fmt.Errorf("the event is not what it says it is: %w", err)
@@ -66,7 +70,7 @@ func eventBelongsHere(raw []byte, held []map[string]interface{}) error {
 			continue
 		}
 		if prior, _ := h["d"].(string); prior != ev.PriorSAID {
-			return fmt.Errorf("the event does not follow the event held before it")
+			return errAnotherPrior
 		}
 		return nil
 	}

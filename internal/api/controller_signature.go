@@ -107,12 +107,16 @@ func verifyControllerSignatures(raw []byte, offered []string, published publishe
 	if published == nil {
 		return nil, fmt.Errorf("this witness cannot read the log an event extends, so it will not attest to one")
 	}
-	if n, terr := tip(); terr == nil && int(ev.SN) > n+1 {
+	n, err := tip()
+	if err != nil {
+		return nil, fmt.Errorf("%w (%v)", store.ErrUnread, err)
+	}
+	if int(ev.SN) > n+1 {
 		return checkPastAGap(ev, raw, offered, published, n)
 	}
 	held, err := published(int(ev.SN))
 	if err != nil {
-		return nil, fmt.Errorf("an event is checked against the whole log before it, and %v; "+
+		return nil, fmt.Errorf("an event is checked against the whole log before it, and %w; "+
 			"send the log from its inception", err)
 	}
 	log, err := keri.ValidateSignedKEL(messagesOf(held))
@@ -144,7 +148,7 @@ func checkPastAGap(ev *keri.Event, raw []byte, offered []string, published publi
 	}
 	held, err := published(tip + 1)
 	if err != nil {
-		return nil, fmt.Errorf("an event is checked against the whole log before it, and %v; "+
+		return nil, fmt.Errorf("an event is checked against the whole log before it, and %w; "+
 			"send the log from its inception", err)
 	}
 	log, err := keri.ValidateSignedKEL(messagesOf(held))

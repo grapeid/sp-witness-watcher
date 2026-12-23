@@ -64,7 +64,8 @@ func TestEventsStoredAtTheWrongPlaceAreRepaired(t *testing.T) {
 	if err := st.db.QueryRow(`SELECT sequence_num FROM kel_events WHERE aid=? AND event_json LIKE '%"s":"11"%'`, aid).Scan(&at17); err != nil || at17 != "17" {
 		t.Fatalf("event 11 is at %s", at17)
 	}
-	d, ok, _ := st.GetObservationDigest(aid, 17)
+	seen, _ := st.Observation(aid, 17)
+	d, ok := seen.Digest, seen.Held
 	if !ok || d == "Ewrong" {
 		t.Fatal("the rolling digest was not recomputed")
 	}
@@ -176,14 +177,16 @@ func TestFillingAHoleMovesTheTipAndTheLaterDigests(t *testing.T) {
 	if tip, said, _ := st.UnbrokenTip("EAid"); tip != 1 || said != "E1" {
 		t.Fatalf("with place 2 empty the tip is %d %s", tip, said)
 	}
-	before, _, _ := st.GetObservationDigest("EAid", 3)
+	beforeSeen, _ := st.Observation("EAid", 3)
+	before := beforeSeen.Digest
 	if _, _, err := st.AcceptEvent("EAid", 2, ev(2), "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if tip, _, _ := st.UnbrokenTip("EAid"); tip != 3 {
 		t.Fatalf("with the hole filled the tip is %d", tip)
 	}
-	after, _, _ := st.GetObservationDigest("EAid", 3)
+	afterSeen, _ := st.Observation("EAid", 3)
+	after := afterSeen.Digest
 	all, _ := st.GetKELEvents("EAid")
 	want, _ := digest.KelDigestAtSeq(all, 3)
 	var stored string

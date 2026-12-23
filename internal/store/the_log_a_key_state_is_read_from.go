@@ -18,16 +18,18 @@ type HeldEvent struct {
 // included, for the same reason the tip stops there. It is empty when no
 // inception is held.
 //
-// The tip is read first and the events below it after. Events are only ever
-// added at a place, never changed, so a log read this way is one this witness
-// held at the moment the tip was read.
+// The tip and the events below it are read in one query, so the log is one this
+// witness held at one moment, also while a recovery rotation replaces its end.
 func (s *ServiceStore) UnbrokenLog(aid string) ([]HeldEvent, error) {
+	// Asked first because it works out and keeps the tip of a log held from
+	// before tips were kept.
 	tip, _, err := s.UnbrokenTip(aid)
 	if err != nil || tip < 0 {
 		return nil, err
 	}
 	rows, err := s.db.Query(`SELECT sequence_num, raw_b64, event_json, received_at FROM kel_events
-		WHERE aid=? AND sequence_num>=0 AND sequence_num<=? ORDER BY sequence_num`, aid, tip)
+		WHERE aid=? AND sequence_num>=0
+		AND sequence_num<=(SELECT sequence_num FROM unbroken_tips WHERE aid=?) ORDER BY sequence_num`, aid, aid)
 	if err != nil {
 		return nil, err
 	}
@@ -45,9 +47,6 @@ func (s *ServiceStore) UnbrokenLog(aid string) ([]HeldEvent, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
-	}
-	if len(out) != tip+1 {
-		return nil, fmt.Errorf("this witness does not hold place %d of the log below its tip", len(out))
 	}
 	return out, nil
 }

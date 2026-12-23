@@ -37,7 +37,11 @@ var Now = time.Now
 func (s *ServiceStore) Established(aid string) (bool, error) {
 	cutoff := Now().UTC().Add(-EstablishedAfter).Format(time.RFC3339)
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM kel_events WHERE aid=? AND sequence_num >= 1 AND received_at <= ?`, aid, cutoff).Scan(&n)
+	// History a recovery rotation replaced still counts: an identity recovering
+	// from a theft is not a new one.
+	err := s.db.QueryRow(`SELECT (SELECT COUNT(*) FROM kel_events WHERE aid=? AND sequence_num >= 1 AND received_at <= ?)
+		+ (SELECT COUNT(*) FROM superseded_events WHERE aid=? AND sequence_num >= 1 AND received_at <= ?)`,
+		aid, cutoff, aid, cutoff).Scan(&n)
 	return n > 0, err
 }
 
