@@ -349,25 +349,47 @@ func TestARecoverySettlesTheConflictsItReplacesAndNoOthers(t *testing.T) {
 	wantStatus(t, postEvent(t, w.router, aid, one.raw, a.priv), 200, "an interaction")
 	wantStatus(t, postEvent(t, w.router, aid, other.raw, a.priv), 409, "another at its place")
 	rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
-	if err := w.srv.Store.KeepConflicting(aid, 1, rot.said, base64.StdEncoding.EncodeToString(rot.raw),
-		cesrSig(ed25519.Sign(b.priv, rot.raw))); err != nil {
-		t.Fatal(err)
+	refusedBefore := func(e madeEvent) {
+		t.Helper()
+		if err := w.srv.Store.KeepConflicting(aid, 1, e.said, base64.StdEncoding.EncodeToString(e.raw),
+			cesrSig(ed25519.Sign(b.priv, e.raw))); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if n := len(getLog(t, w.router, aid).Conflicting); n != 2 || !rivalFlagAt(t, w.router, aid, "1") {
-		t.Fatalf("%d conflicts served before the recovery", n)
+	refusedBefore(rot)
+	served := func(when string, want ...madeEvent) {
+		t.Helper()
+		log := getLog(t, w.router, aid)
+		got := map[interface{}]bool{}
+		for _, c := range log.Conflicting {
+			got[c["said"]] = true
+		}
+		for _, e := range want {
+			if !got[e.said] {
+				t.Fatalf("%s: %s is not served as a second history", when, e.said)
+			}
+		}
+		if len(got) != len(want) || rivalFlagAt(t, w.router, aid, "1") != (len(want) > 0) {
+			t.Fatalf("%s: %d conflicts served, want %d", when, len(got), len(want))
+		}
 	}
+	served("before the recovery", other, rot)
 	w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "the rotation sent again")
-	if n := len(getLog(t, w.router, aid).Conflicting); n != 0 || rivalFlagAt(t, w.router, aid, "1") {
-		t.Fatalf("%d conflicts served after the recovery", n)
-	}
+	served("after the recovery")
 
 	second := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
 	wantStatus(t, postEvent(t, w.router, aid, second.raw, b.priv), 409, "a second rotation at the place")
 	w.restart()
-	log := getLog(t, w.router, aid)
-	if len(log.Conflicting) != 1 || log.Conflicting[0]["said"] != second.said || !rivalFlagAt(t, w.router, aid, "1") {
-		t.Fatalf("the second rotation is not served as a second history: %v", log.Conflicting)
-	}
+	served("after a second rotation", second)
+
+	// The same where both rotations had been refused before the recovery.
+	w = startWitness(t, t.TempDir())
+	wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+	wantStatus(t, postEvent(t, w.router, aid, one.raw, a.priv), 200, "an interaction")
+	refusedBefore(rot)
+	refusedBefore(second)
+	w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "one of the rotations sent again")
+	served("after the recovery, with another rotation refused before it", second)
 }
 
 // Two holders of one key sign different interactions at one place, and each
@@ -464,6 +486,8 @@ func TestARecoveryBringsWitnessesThatDisagreedToOneLog(t *testing.T) {
 
 // Many rotations and interactions arriving together leave one history: one of the
 // rotations is receipted and no other, and the log held verifies from its start.
+// None is answered that the log moved while it was judged: they are judged one
+// at a time.
 func TestRotationsArrivingTogetherLeaveOneReceipted(t *testing.T) {
 	aid, icp, a, b := anIdentity(t)
 	one := saying(t, aid, icp.said, 1, "one")
@@ -480,10 +504,13 @@ func TestRotationsArrivingTogetherLeaveOneReceipted(t *testing.T) {
 		post := func(e madeEvent, by keyPair, rotation bool) {
 			defer wg.Done()
 			rec := postEvent(t, w.router, aid, e.raw, by.priv)
+			mu.Lock()
+			defer mu.Unlock()
+			if rec.Code >= 500 {
+				t.Errorf("an event was answered %d: %s", rec.Code, rec.Body)
+			}
 			if rec.Code == http.StatusOK && rotation {
-				mu.Lock()
 				rotations++
-				mu.Unlock()
 			}
 		}
 		for i := 0; i < 6; i++ {
