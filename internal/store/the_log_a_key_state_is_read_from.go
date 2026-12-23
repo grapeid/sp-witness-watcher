@@ -28,7 +28,7 @@ func (s *ServiceStore) UnbrokenLog(aid string) ([]HeldEvent, error) {
 		return nil, err
 	}
 	rows, err := s.db.Query(`SELECT sequence_num, raw_b64, event_json, received_at FROM kel_events
-		WHERE aid=? AND sequence_num>=0 
+		WHERE aid=? AND sequence_num>=0
 		AND sequence_num<=(SELECT sequence_num FROM unbroken_tips WHERE aid=?) ORDER BY sequence_num`, aid, aid)
 	if err != nil {
 		return nil, err

@@ -26,7 +26,6 @@ type Server struct {
 	Store    *store.ServiceStore
 	Identity *sign.Identity
 	lim      *ipLimiter
-	judging  eventLocks
 }
 
 func New(st *store.ServiceStore, id *sign.Identity) *Server {
@@ -232,13 +231,6 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 	// its prior, the event this witness holds one place before it. Without
 	// this anybody could plant an inception, under an identifier no witness
 	// holds yet, that its real controller never made.
-	//
-	// One event of an identity is judged and stored at a time, from here to its
-	// receipt: a recovery rotation can replace the end of the log another event
-	// was being judged against.
-	mu := s.judging.of(req.AID)
-	mu.Lock()
-	defer mu.Unlock()
 	events, _ := s.Store.GetKELEvents(req.AID)
 	// The controller's signature, checked against the key in force as this
 	// witness holds the log, before the event is held back or counted as a
@@ -305,10 +297,6 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 	// interactions held there and after (accept). Something else there is a
 	// conflict.
 	d, err := s.accept(req.AID, seq, event, rawEvent, verified)
-	if errors.Is(err, store.ErrLogMoved) {
-		writeErr(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
 	if errors.Is(err, store.ErrConflict) {
 		// Correctly signed (checked above) and different from what is held: a second
 		// history, unless what is held at that place is a recovery rotation that
@@ -416,7 +404,7 @@ func (s *Server) handleWitnessKel(w http.ResponseWriter, r *http.Request) {
 	// signature over them, so whoever asks can verify the log for itself rather
 	// than take this service's word for it. A log that cannot be verified cannot
 	// prove anything, either way.
-	held, err := s.Store.ServedLog(aid)
+	held, rivals, err := s.Store.ServedLog(aid)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -435,11 +423,6 @@ func (s *Server) handleWitnessKel(w http.ResponseWriter, r *http.Request) {
 	}
 	// The other histories seen, which is what lets a verifier holding the first one
 	// be shown the second, and the reverse.
-	rivals, err := s.Store.ConflictingEvents(aid)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
 	conflicting := make([]map[string]interface{}, 0, len(rivals))
 	for _, c := range rivals {
 		first, all := servedSignatures(c.CesrSignature)
@@ -478,7 +461,18 @@ func (s *Server) handleKelDigest(w http.ResponseWriter, r *http.Request) {
 	var digestP, firstSeenP, sinceP *string
 	rival := false
 	if aid != "" && seqStr != "" {
-		if d, seenAt, ok, err := s.Store.Observation(aid, seq); err == nil && ok {
+		seen, err := s.Store.Observation(aid, seq)
+		if err != nil {
+			// Never signed as nothing seen: it could not be read.
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		// Whether a validly signed event that conflicts with a held one is kept at
+		// or below this place, which a digest of the held branch cannot show. The
+		// asker then fetches the log and judges both branches itself.
+		rival = seen.RivalAtOrBelow
+		if seen.Held {
+			d, seenAt := seen.Digest, seen.At
 			since, _ := s.Store.ObservedSince(aid)
 			// first_seen_at is when this service saw the log through this place,
 			// from its own observation: it dates the first digest it held at that
@@ -496,14 +490,6 @@ func (s *Server) handleKelDigest(w http.ResponseWriter, r *http.Request) {
 			}
 			if seenAt != "" {
 				firstSeenP = &seenAt
-			}
-		}
-		// Whether a validly signed event that conflicts with a held one is kept at
-		// or below this place, which a digest of the held branch cannot show. The
-		// asker then fetches the log and judges both branches itself.
-		if rivals, err := s.Store.ConflictingEvents(aid); err == nil {
-			for _, c := range rivals {
-				rival = rival || c.SequenceNum <= seq
 			}
 		}
 	}
@@ -535,15 +521,19 @@ func (s *Server) handleKelCheck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	d, seenAt, ok, _ := s.Store.Observation(req.AID, req.Seq)
-	match := ok && d == req.Digest
+	seen, err := s.Store.Observation(req.AID, req.Seq)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	match := seen.Held && seen.Digest == req.Digest
 	out := map[string]interface{}{"match": match}
-	if ok {
-		out["our_digest"] = d
+	if seen.Held {
+		out["our_digest"] = seen.Digest
 		// When this service first saw the log through this place, from its own
 		// observation, as the digest answer says it: not how long it has been
 		// looking at the identity.
-		out["our_first_seen_at"] = seenAt
+		out["our_first_seen_at"] = seen.At
 	}
 	jsonOK(w, out)
 }

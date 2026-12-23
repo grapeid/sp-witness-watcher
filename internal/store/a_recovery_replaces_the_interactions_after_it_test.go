@@ -1,6 +1,8 @@
 package store
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -13,10 +15,10 @@ func link(ilk, said, prior string, sn int) map[string]interface{} {
 
 func aReceipt(said string) (string, string) { return "BWitness", "sig-" + said }
 
-// The store takes a replacement only for the log it was judged against, and an
-// event judged against a log since replaced is not stored on the new one. The
-// callers hold a lock for each identity; this is what holds without it.
-func TestAnEventJudgedAgainstALogThatMovedIsNotStored(t *testing.T) {
+// Whatever was judged, and whatever arrived since, the store replaces
+// interactions only, only after the event the rotation follows, and stores no
+// event that follows a replaced one.
+func TestTheStoreChecksAgainWhatAReplacementRestsOn(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -31,22 +33,24 @@ func TestAnEventJudgedAgainstALogThatMovedIsNotStored(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	replace := func(ev map[string]interface{}, sn, tip int, tipSAID string) error {
-		_, err := st.Supersede("EAid", sn, ev, "cmF3", "sig", tip, tipSAID, aReceipt)
+	replace := func(ev map[string]interface{}, sn int) error {
+		_, err := st.Supersede("EAid", sn, ev, "cmF3", "sig", aReceipt)
 		return err
 	}
-	rot := link("rot", "R1", "E0", 1)
-	for what, err := range map[string]error{
-		"a shorter log":            replace(rot, 1, 1, "E1"),
-		"a longer log":             replace(rot, 1, 3, "E3"),
-		"another event at the end": replace(rot, 1, 2, "Eother"),
+	for what, c := range map[string]struct {
+		ev   map[string]interface{}
+		sn   int
+		want error
+	}{
+		"a rotation after an event not held there": {link("rot", "R2", "Eother", 2), 2, ErrFollowsReplaced},
+		"a rotation past the end":                  {link("rot", "R3", "E2", 3), 3, ErrConflict},
+		"an interaction":                           {link("ixn", "X1", "E0", 1), 1, nil},
+		"a delegated rotation":                     {link("drt", "D1", "E0", 1), 1, nil},
+		"an event at the inception's place":        {link("rot", "R0", "", 0), 0, nil},
 	} {
-		if !errors.Is(err, ErrLogMoved) {
-			t.Fatalf("a replacement judged against %s: %v", what, err)
+		if err := replace(c.ev, c.sn); err == nil || (c.want != nil && !errors.Is(err, c.want)) {
+			t.Fatalf("%s: %v", what, err)
 		}
-	}
-	if err := replace(link("ixn", "X1", "E0", 1), 1, 2, "E2"); err == nil {
-		t.Fatal("an interaction replaced events")
 	}
 	if tip, said, _ := st.UnbrokenTip("EAid"); tip != 2 || said != "E2" {
 		t.Fatalf("a refused replacement moved the tip to %d %s", tip, said)
@@ -55,26 +59,78 @@ func TestAnEventJudgedAgainstALogThatMovedIsNotStored(t *testing.T) {
 		t.Fatalf("a refused replacement left %d events as replaced", len(gone))
 	}
 
-	if err := replace(rot, 1, 2, "E2"); err != nil {
+	if err := replace(link("rot", "R1", "E0", 1), 1); err != nil {
 		t.Fatal(err)
 	}
 	// Judged while E1 and E2 were held: each names a replaced event as its prior.
-	if err := put(link("ixn", "E2b", "E1", 2), 2); !errors.Is(err, ErrLogMoved) {
+	if err := put(link("ixn", "E2b", "E1", 2), 2); !errors.Is(err, ErrFollowsReplaced) {
 		t.Fatalf("an event after a replaced one, at the next place: %v", err)
 	}
-	if err := put(link("ixn", "E3", "E2", 3), 3); !errors.Is(err, ErrLogMoved) {
+	if err := put(link("ixn", "E3", "E2", 3), 3); !errors.Is(err, ErrFollowsReplaced) {
 		t.Fatalf("an event after a replaced one, further on: %v", err)
 	}
-	// Whatever the caller judged, a rotation is never replaced.
 	if err := put(link("ixn", "E2c", "R1", 2), 2); err != nil {
 		t.Fatal(err)
 	}
-	if err := replace(link("rot", "R1b", "E0", 1), 1, 2, "E2c"); !errors.Is(err, ErrConflict) {
+	if err := replace(link("rot", "R2b", "E1", 2), 2); !errors.Is(err, ErrFollowsReplaced) {
+		t.Fatalf("a rotation after a replaced event: %v", err)
+	}
+	// Whatever the caller judged, a rotation is never replaced.
+	if err := replace(link("rot", "R1b", "E0", 1), 1); !errors.Is(err, ErrConflict) {
 		t.Fatalf("a rotation was replaced: %v", err)
 	}
-	log, err := st.UnbrokenLog("EAid")
-	if err != nil || len(log) != 3 {
+	// Nor is anything in a log with an empty place.
+	if err := put(link("ixn", "E5", "E4", 5), 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := replace(link("rot", "R2", "R1", 2), 2); !errors.Is(err, ErrConflict) {
+		t.Fatalf("a log with an empty place was replaced: %v", err)
+	}
+	if log, err := st.UnbrokenLog("EAid"); err != nil || len(log) != 3 {
 		t.Fatalf("%d events held (%v)", len(log), err)
+	}
+}
+
+// A conflict can be found before a recovery and written down after it. An
+// interaction of the replaced history is then no second history; one of the
+// recovered log is, and so is a rotation.
+func TestAConflictWrittenDownAfterARecoveryIsKeptOnlyWhenItIsOne(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	put := func(ev map[string]interface{}, sn int) {
+		if _, _, err := st.AcceptEvent("EAid", sn, ev, "cmF3", "sig"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(link("icp", "E0", "", 0), 0)
+	put(link("ixn", "E1", "E0", 1), 1)
+	put(link("ixn", "E2", "E1", 2), 2)
+	if _, err := st.Supersede("EAid", 1, link("rot", "R1", "E0", 1), "cmF3", "sig", aReceipt); err != nil {
+		t.Fatal(err)
+	}
+	put(link("ixn", "N2", "R1", 2), 2)
+	for _, c := range []struct {
+		what string
+		ev   map[string]interface{}
+		sn   int
+		kept bool
+	}{
+		{"an interaction at the rotation's place", link("ixn", "X1", "E0", 1), 1, false},
+		{"an interaction after a replaced one", link("ixn", "X2", "E1", 2), 2, false},
+		{"another interaction of the recovered log", link("ixn", "X3", "R1", 2), 2, true},
+		{"another rotation at the rotation's place", link("rot", "X4", "E0", 1), 1, true},
+	} {
+		before, _ := st.ConflictingEvents("EAid")
+		raw, _ := json.Marshal(c.ev)
+		if err := st.KeepConflicting("EAid", c.sn, c.ev["d"].(string), base64.StdEncoding.EncodeToString(raw), "sig"); err != nil {
+			t.Fatal(err)
+		}
+		if after, _ := st.ConflictingEvents("EAid"); (len(after) > len(before)) != c.kept {
+			t.Errorf("%s: kept %v, want %v", c.what, !c.kept, c.kept)
+		}
 	}
 }
 
@@ -97,11 +153,11 @@ func TestAReplacementIsDatedWhenItIsSeenAndKeepsTheHistoryItReplaced(t *testing.
 		}
 	}
 	clock = then.Add(48 * time.Hour)
-	if _, err := st.Supersede("EAid", 1, link("rot", "R1", "E0", 1), "cmF3", "sig", 1, "E1", aReceipt); err != nil {
+	if _, err := st.Supersede("EAid", 1, link("rot", "R1", "E0", 1), "cmF3", "sig", aReceipt); err != nil {
 		t.Fatal(err)
 	}
-	if _, at, ok, _ := st.Observation("EAid", 1); !ok || at != clock.Format(time.RFC3339) {
-		t.Fatalf("the rotation's digest is dated %s", at)
+	if seen, _ := st.Observation("EAid", 1); !seen.Held || seen.At != clock.Format(time.RFC3339) {
+		t.Fatalf("the rotation's digest is dated %s", seen.At)
 	}
 	gone, _ := st.SupersededEvents("EAid")
 	if len(gone) != 1 || gone[0].ObservedAt != then.Format(time.RFC3339) || gone[0].ReceivedAt != then.Format(time.RFC3339) {

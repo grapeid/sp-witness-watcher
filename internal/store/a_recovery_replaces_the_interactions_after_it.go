@@ -34,12 +34,13 @@ type SupersededEvent struct {
 // Supersede stores a recovery rotation at its place and moves every event held
 // from there to the end of the log to superseded_events, in one transaction.
 //
-// Whether the rotation may replace them is keri-go's judgement (Admit), made
-// before this is called against the log ending at place tip with event tipSAID.
-// That event's identifier commits to the whole log below it, so when it is still
-// the end of what is held, what is replaced is what was judged; otherwise
-// nothing is written and the answer is ErrLogMoved. As a second lock on the rule
-// that matters most, anything but interactions in the way is refused here too.
+// The rotation has been verified, and judged to replace them by keri-go (Admit),
+// before this is called, against the log as it was read. What that rests on is
+// checked again here, over the log as it is now: the event below the rotation's
+// place is still the one it follows, which commits to everything below it
+// (otherwise ErrFollowsReplaced), and nothing but interactions stands from its
+// place on, with no empty place (otherwise ErrConflict). So an interaction added
+// meanwhile is replaced with the rest, and a rotation added meanwhile stands.
 //
 // The rolling digest at the rotation's place is a new one, first seen now; the
 // places after it are no longer held, so nothing is answered for them.
@@ -49,7 +50,7 @@ type SupersededEvent struct {
 // end of the log). It is kept, and no longer served as a second history. A
 // conflicting rotation is not settled: it is one.
 func (s *ServiceStore) Supersede(aid string, seq int, event map[string]interface{}, rawB64, sig string,
-	tip int, tipSAID string, receipt Receipt) (kelDigest string, err error) {
+	receipt Receipt) (kelDigest string, err error) {
 
 	said, _ := event["d"].(string)
 	if t, _ := event["t"].(string); t != "rot" || said == "" || seq < 1 {
@@ -60,11 +61,12 @@ func (s *ServiceStore) Supersede(aid string, seq int, event map[string]interface
 		if err != nil {
 			return err
 		}
-		if len(held) == 0 || digest.CurrentSeq(held) != tip || len(held) != tip+1 || seq > tip {
-			return ErrLogMoved
+		if seq >= len(held) || digest.CurrentSeq(held) != len(held)-1 {
+			return fmt.Errorf("%w at seq %d: the log held is not whole there", ErrConflict, seq)
 		}
-		if last, _ := held[tip]["d"].(string); last != tipSAID {
-			return ErrLogMoved
+		prior, _ := event["p"].(string)
+		if below, _ := held[seq-1]["d"].(string); below == "" || below != prior {
+			return ErrFollowsReplaced
 		}
 		now := Now().UTC().Format(time.RFC3339)
 		for _, ev := range held[seq:] {
@@ -113,14 +115,6 @@ func (s *ServiceStore) Supersede(aid string, seq int, event map[string]interface
 	return kelDigest, err
 }
 
-// HoldsPast says whether any event is held after place tip: with tip the
-// unbroken tip, whether there is an empty place with events after it.
-func (s *ServiceStore) HoldsPast(aid string, tip int) (bool, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(1) FROM kel_events WHERE aid=? AND sequence_num>?`, aid, tip).Scan(&n)
-	return n > 0, err
-}
-
 // settleConflicts marks the conflicts at or after seq that the rotation by
 // settles (see Supersede).
 func settleConflicts(ctx context.Context, c *sql.Conn, aid string, seq int, by string) error {
@@ -135,14 +129,7 @@ func settleConflicts(ctx context.Context, c *sql.Conn, aid string, seq int, by s
 		if err := rows.Scan(&said, &rawB64); err != nil {
 			return err
 		}
-		var ev struct {
-			T string `json:"t"`
-		}
-		raw, err := base64.StdEncoding.DecodeString(rawB64)
-		if err == nil {
-			err = json.Unmarshal(raw, &ev)
-		}
-		if said == by || (err == nil && ev.T == "ixn") {
+		if said == by || isInteraction(rawB64) {
 			settled = append(settled, said)
 		}
 	}
@@ -157,6 +144,22 @@ func settleConflicts(ctx context.Context, c *sql.Conn, aid string, seq int, by s
 	}
 	return nil
 }
+
+// published is what this store reads of an event's published bytes.
+type published struct {
+	Ilk   string `json:"t"`
+	Prior string `json:"p"`
+}
+
+// publishedEvent reads published bytes, in base64; empty when they do not read.
+func publishedEvent(rawB64 string) (ev published) {
+	if raw, err := base64.StdEncoding.DecodeString(rawB64); err != nil || json.Unmarshal(raw, &ev) != nil {
+		return published{}
+	}
+	return ev
+}
+
+func isInteraction(rawB64 string) bool { return publishedEvent(rawB64).Ilk == "ixn" }
 
 // SupersededEvents are aid's replaced events, in the order they were replaced.
 func (s *ServiceStore) SupersededEvents(aid string) ([]SupersededEvent, error) {

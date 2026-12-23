@@ -1,10 +1,13 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -219,12 +222,26 @@ type PublishedEvent struct {
 // only sound against the whole history, and a log with a hole in it would
 // answer a narrower question than the one asked.
 func (s *ServiceStore) PublishedLogBefore(aid string, sn int) ([]PublishedEvent, error) {
-	rows, err := s.db.Query(`SELECT sequence_num, raw_b64, cesr_signature FROM kel_events WHERE aid=? AND sequence_num>=0 AND sequence_num<? ORDER BY sequence_num`, aid, sn)
+	out, err := s.publishedLog(aid, sn)
+	if err == nil && len(out) != sn {
+		return nil, fmt.Errorf("this witness does not hold place %d of the log", len(out))
+	}
+	return out, err
+}
+
+// WholePublishedLog is everything held of aid's log, as PublishedLogBefore gives
+// it. An empty place with events after it makes it an error.
+func (s *ServiceStore) WholePublishedLog(aid string) ([]PublishedEvent, error) {
+	return s.publishedLog(aid, math.MaxInt64)
+}
+
+func (s *ServiceStore) publishedLog(aid string, before int) ([]PublishedEvent, error) {
+	rows, err := s.db.Query(`SELECT sequence_num, raw_b64, cesr_signature FROM kel_events WHERE aid=? AND sequence_num>=0 AND sequence_num<? ORDER BY sequence_num`, aid, before)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]PublishedEvent, 0, sn)
+	var out []PublishedEvent
 	for rows.Next() {
 		var at int
 		var rawB64, sig string
@@ -246,9 +263,6 @@ func (s *ServiceStore) PublishedLogBefore(aid string, sn int) ([]PublishedEvent,
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
-	}
-	if len(out) != sn {
-		return nil, fmt.Errorf("this witness does not hold place %d of the log", len(out))
 	}
 	return out, nil
 }
@@ -341,9 +355,11 @@ func (s *ServiceStore) GetKELEvents(aid string) ([]map[string]interface{}, error
 	return out, rows.Err()
 }
 
-// maxConflictingPerIdentity bounds what one identity can make this service keep.
-// Only an event its controller signed reaches here, so the bound is for a
-// controller that signs without end.
+// maxConflictingPerIdentity bounds what one identity can make this service keep
+// of each kind: interactions, and events that set its keys. Only an event its
+// controller signed reaches here, so the bound is for a controller that signs
+// without end. Each kind has its own, so interactions, which a later recovery
+// settles, cannot use up the room for a second rotation, which nothing settles.
 const maxConflictingPerIdentity = 32
 
 // ConflictingEvent is an event kept beside the one this service holds at its place.
@@ -356,23 +372,56 @@ type ConflictingEvent struct {
 
 // KeepConflicting keeps a correctly signed event that conflicts with the one
 // held at its place, exactly as published. Keeping it again is a no-op.
+//
+// A recovery rotation can be stored after the conflict was found and before this
+// is called. An interaction of the history it replaced is no second history, and
+// Supersede did not see it to settle, so it is not kept.
 func (s *ServiceStore) KeepConflicting(aid string, sn int, said, rawB64, sig string) error {
-	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(1) FROM conflicting_events WHERE aid=? AND settled_by=''`, aid).Scan(&n); err != nil {
+	return s.immediately(func(ctx context.Context, c *sql.Conn) error {
+		if isInteraction(rawB64) {
+			var replaced int
+			if err := c.QueryRowContext(ctx, `SELECT COUNT(1) FROM superseded_events WHERE aid=? AND (said=? OR
+					(sequence_num=? AND superseded_by=(SELECT json_extract(event_json, '$.d') FROM kel_events WHERE aid=? AND sequence_num=?)))`,
+				aid, publishedEvent(rawB64).Prior, sn, aid, sn).Scan(&replaced); err != nil || replaced > 0 {
+				return err
+			}
+		}
+		kept, err := conflictingIn(ctx, c, aid)
+		if err != nil {
+			return err
+		}
+		n := 0
+		for _, k := range kept {
+			if k.SAID == said {
+				return nil
+			}
+			if isInteraction(k.RawB64) == isInteraction(rawB64) {
+				n++
+			}
+		}
+		if n >= maxConflictingPerIdentity {
+			log.Printf("[witness] %s has %d conflicts of one kind kept; %s at %d is not kept", aid, n, said, sn)
+			return nil
+		}
+		_, err = c.ExecContext(ctx, `INSERT OR IGNORE INTO conflicting_events (aid, sequence_num, said, raw_b64, cesr_signature, received_at) VALUES (?,?,?,?,?,?)`,
+			aid, sn, said, rawB64, sig, Now().UTC().Format(time.RFC3339))
 		return err
-	}
-	if n >= maxConflictingPerIdentity {
-		return nil
-	}
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO conflicting_events (aid, sequence_num, said, raw_b64, cesr_signature, received_at) VALUES (?,?,?,?,?,?)`,
-		aid, sn, said, rawB64, sig, Now().UTC().Format(time.RFC3339))
-	return err
+	})
 }
 
 // ConflictingEvents are the events kept beside the ones held, in the order seen,
 // but for those a recovery rotation has settled (Supersede).
 func (s *ServiceStore) ConflictingEvents(aid string) ([]ConflictingEvent, error) {
-	rows, err := s.db.Query(`SELECT sequence_num, said, raw_b64, cesr_signature FROM conflicting_events WHERE aid=? AND settled_by='' ORDER BY sequence_num, received_at`, aid)
+	return conflictingIn(context.Background(), s.db, aid)
+}
+
+// querier is the database, a connection to it or a transaction.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func conflictingIn(ctx context.Context, q querier, aid string) ([]ConflictingEvent, error) {
+	rows, err := q.QueryContext(ctx, `SELECT sequence_num, said, raw_b64, cesr_signature FROM conflicting_events WHERE aid=? AND settled_by='' ORDER BY sequence_num, received_at`, aid)
 	if err != nil {
 		return nil, err
 	}
@@ -397,12 +446,18 @@ type ServedEvent struct {
 	CesrSignature string
 }
 
-// ServedLog is aid's held log, by place. It is one query, so every event comes
-// with its own bytes even while a recovery rotation is replacing some.
-func (s *ServiceStore) ServedLog(aid string) ([]ServedEvent, error) {
-	rows, err := s.db.Query(`SELECT event_json, raw_b64, cesr_signature FROM kel_events WHERE aid=? ORDER BY sequence_num`, aid)
+// ServedLog is aid's held log, by place, and the conflicts served beside it,
+// both as they stood at one moment, even while a recovery rotation is replacing
+// events and settling conflicts.
+func (s *ServiceStore) ServedLog(aid string) ([]ServedEvent, []ConflictingEvent, error) {
+	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT event_json, raw_b64, cesr_signature FROM kel_events WHERE aid=? ORDER BY sequence_num`, aid)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer rows.Close()
 	var out []ServedEvent
@@ -410,23 +465,39 @@ func (s *ServiceStore) ServedLog(aid string) ([]ServedEvent, error) {
 		var e ServedEvent
 		var parsed string
 		if err := rows.Scan(&parsed, &e.RawB64, &e.CesrSignature); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := json.Unmarshal([]byte(parsed), &e.Event); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	rows.Close()
+	conflicts, err := conflictingIn(context.Background(), tx, aid)
+	return out, conflicts, err
 }
 
-// Observation is the rolling digest this service holds at place seq and when it
-// first saw the log through there, read together so one is never given with the
-// other's successor. ok is false when it holds none.
-func (s *ServiceStore) Observation(aid string, seq int) (digest, at string, ok bool, err error) {
-	err = s.db.QueryRow(`SELECT kel_digest, observed_at FROM observations WHERE aid=? AND sequence_num=?`, aid, seq).Scan(&digest, &at)
-	if err == sql.ErrNoRows {
-		return "", "", false, nil
-	}
-	return digest, at, err == nil, err
+// Observed is what this service answers about one place of a log.
+type Observed struct {
+	// Held is whether it holds the log through there; Digest is then the rolling
+	// digest, and At when it first saw the log through there.
+	Held       bool
+	Digest, At string
+	// RivalAtOrBelow is whether a conflicting event is served at or below it.
+	RivalAtOrBelow bool
+}
+
+// Observation is what this service holds at place seq. It is one query, so what
+// is signed from it was all true at one moment.
+func (s *ServiceStore) Observation(aid string, seq int) (Observed, error) {
+	var digest, at sql.NullString
+	var o Observed
+	err := s.db.QueryRow(`SELECT o.kel_digest, o.observed_at,
+			EXISTS(SELECT 1 FROM conflicting_events WHERE aid=? AND sequence_num<=? AND settled_by='')
+		FROM (SELECT 1) LEFT JOIN observations o ON o.aid=? AND o.sequence_num=?`, aid, seq, aid, seq).Scan(&digest, &at, &o.RivalAtOrBelow)
+	o.Held, o.Digest, o.At = digest.Valid, digest.String, at.String
+	return o, err
 }

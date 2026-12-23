@@ -52,8 +52,8 @@ Sequence numbers are read as KERI writes them, in hexadecimal. An event this
 witness already holds is answered with its receipt, so a controller can send
 from where it thinks the witness stopped; a different event at a held place is
 a conflict, answered `409` with `"error": "duplicate_sequence"` as the core's own
-witness answers it, unless it is a recovery rotation (below). An event that fills a place left empty recomputes every later
-rolling digest.
+witness answers it, unless it is a recovery rotation (below). An event that fills
+a place left empty recomputes every later rolling digest.
 
 An event is accepted only if it is what it says it is: well formed, digesting
 to its own identifier, an inception deriving its identity's identifier, and any

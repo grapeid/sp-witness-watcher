@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/LF-Decentralized-Trust-labs/identity-bot/identity-agent-core/witnessproto"
 	keri "github.com/grapeid/keri-go"
@@ -150,8 +151,8 @@ func TestARecoveryRotationReplacesTheInteractionsHeldFromItsPlace(t *testing.T) 
 	digests := map[string]string{}
 	for i, e := range []madeEvent{icp, one, two, three} {
 		w.receiptIn(postEvent(t, w.router, aid, e.raw, a.priv), e, fmt.Sprintf("event %d", i))
-		d, _, _, _ := w.srv.Store.Observation(aid, i)
-		digests[e.said] = d
+		seen, _ := w.srv.Store.Observation(aid, i)
+		digests[e.said] = seen.Digest
 	}
 	w.restart()
 
@@ -187,7 +188,8 @@ func TestARecoveryRotationReplacesTheInteractionsHeldFromItsPlace(t *testing.T) 
 
 		// The watcher's answers: the replaced end is not testified to any more.
 		for seq, held := range map[int]bool{1: true, 2: true, 3: false} {
-			d, _, ok, err := w.srv.Store.Observation(aid, seq)
+			seen, err := w.srv.Store.Observation(aid, seq)
+			d, ok := seen.Digest, seen.Held
 			if err != nil || ok != held {
 				t.Fatalf("%s: a digest at %d is held: %v, want %v (%v)", when, seq, ok, held, err)
 			}
@@ -550,10 +552,178 @@ func TestALaterEventOfARecoveredLogIsToldThePlaceIsTaken(t *testing.T) {
 	w.tipIs(aid, 3, three2.said, "after the recovered log")
 }
 
+// stalled is a client that never reads its answer.
+type stalled struct {
+	http.ResponseWriter
+	writing chan struct{}
+	release chan struct{}
+}
+
+func (s *stalled) Write(b []byte) (int, error) {
+	close(s.writing)
+	<-s.release
+	return len(b), nil
+}
+
+// Nobody holds up an owner's recovery by not reading an answer about their
+// identity: nothing waits on another request.
+func TestAClientThatDoesNotReadItsAnswerHoldsUpNobody(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	aid, icp, a, b := anIdentity(t)
+	wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+	one := saying(t, aid, icp.said, 1, "one")
+	wantStatus(t, postEvent(t, w.router, aid, one.raw, a.priv), 200, "an interaction")
+
+	s := &stalled{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		body, _ := json.Marshal(map[string]interface{}{"aid": aid, "cesr_signature": "junk",
+			"event_b64": base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf(`{"t":"ixn","i":%q,"s":"<"}`, aid)))})
+		w.srv.handleWitnessEvent(s, httptest.NewRequest(http.MethodPost, "/witness/event", bytes.NewReader(body)))
+	}()
+	<-s.writing
+	answered := make(chan *httptest.ResponseRecorder, 1)
+	rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+	go func() { answered <- postEvent(t, w.router, aid, rot.raw, b.priv) }()
+	select {
+	case rec := <-answered:
+		w.receiptIn(rec, rot, "the recovery")
+	case <-time.After(10 * time.Second):
+		t.Error("the owner's recovery waited for a stranger to read an answer")
+	}
+	close(s.release)
+	<-gone
+}
+
+// Whoever has the current key keeps adding interactions while the owner's
+// recovery arrives. It is taken the first time it is sent, whatever was added
+// between its being judged and stored.
+func TestInteractionsAddedMeanwhileDoNotStopARecovery(t *testing.T) {
+	aid, icp, a, b := anIdentity(t)
+	added := []madeEvent{saying(t, aid, icp.said, 1, "1")}
+	for sn := 2; sn <= 25; sn++ {
+		added = append(added, saying(t, aid, added[sn-2].said, sn, fmt.Sprint(sn)))
+	}
+	for round := 0; round < 12; round++ {
+		w := startWitness(t, t.TempDir())
+		wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+		started, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			for i, e := range added {
+				postEvent(t, w.router, aid, e.raw, a.priv)
+				if i == round/2 {
+					close(started)
+				}
+			}
+		}()
+		if round%2 == 1 {
+			<-started
+		}
+		rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+		w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "the recovery")
+		<-done
+		w.tipIs(aid, 1, rot.said, "after the recovery")
+	}
+}
+
+// What the digest answer says of a log is all true at one moment: the digest of
+// a branch with its conflicts, or that of the recovered log with none.
+func TestADigestAnswerIsOfOneMoment(t *testing.T) {
+	aid, icp, a, b := anIdentity(t)
+	one, other := saying(t, aid, icp.said, 1, "one"), saying(t, aid, icp.said, 1, "other")
+	for round := 0; round < 8; round++ {
+		w := startWitness(t, t.TempDir())
+		wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+		wantStatus(t, postEvent(t, w.router, aid, one.raw, a.priv), 200, "an interaction")
+		wantStatus(t, postEvent(t, w.router, aid, other.raw, a.priv), 409, "another at its place")
+		before, _ := w.srv.Store.Observation(aid, 1)
+		if !before.RivalAtOrBelow {
+			t.Fatal("no rival before the recovery")
+		}
+		w.srv.lim = newIPLimiter(1<<30, time.Minute)
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					rec := httptest.NewRecorder()
+					w.srv.handleKelDigest(rec, httptest.NewRequest(http.MethodGet, "/public/kel-digest?aid="+aid+"&seq=1", nil))
+					var out struct {
+						Digest string `json:"digest"`
+						Rival  bool   `json:"rival_at_or_below"`
+					}
+					json.Unmarshal(rec.Body.Bytes(), &out)
+					if (out.Digest == before.Digest) != out.Rival {
+						t.Errorf("the answer mixes two moments: %s", rec.Body)
+						return
+					}
+				}
+			}()
+		}
+		rot, _ := rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t))
+		wantStatus(t, postEvent(t, w.router, aid, rot, b.priv), 200, "the recovery")
+		close(stop)
+		wg.Wait()
+	}
+}
+
+// A controller cannot hide a second rotation behind many conflicting
+// interactions, which a later recovery settles.
+func TestManyConflictingInteractionsLeaveRoomForASecondRotation(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	aid, icp, a, b := anIdentity(t)
+	c := newKeyPair(t)
+	first := made(rotate(t, aid, icp.said, 1, []keyPair{b}, c))
+	wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+	wantStatus(t, postEvent(t, w.router, aid, first.raw, b.priv), 200, "the first rotation")
+	for i := 0; i < 40; i++ {
+		code := 409
+		if i == 0 {
+			code = 200
+		}
+		wantStatus(t, postEvent(t, w.router, aid, saying(t, aid, first.said, 2, fmt.Sprint(i)).raw, b.priv), code, "an interaction at 2")
+	}
+	if n := len(getLog(t, w.router, aid).Conflicting); n != 32 {
+		t.Fatalf("%d conflicting interactions kept, want the bound of 32", n)
+	}
+	second := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+	placeIsTaken(t, postEvent(t, w.router, aid, second.raw, b.priv), "a second rotation at 1")
+	recovery := made(rotate(t, aid, first.said, 2, []keyPair{c}, newKeyPair(t)))
+	w.receiptIn(postEvent(t, w.router, aid, recovery.raw, c.priv), recovery, "a recovery at 2")
+	log := getLog(t, w.router, aid)
+	if len(log.Conflicting) != 1 || log.Conflicting[0]["said"] != second.said || !rivalFlagAt(t, w.router, aid, "1") {
+		t.Fatalf("the second rotation is not served: %d conflicts", len(log.Conflicting))
+	}
+	// What was settled takes no room any more.
+	wantStatus(t, postEvent(t, w.router, aid, saying(t, aid, recovery.said, 3, "x").raw, c.priv), 200, "an interaction at 3")
+	placeIsTaken(t, postEvent(t, w.router, aid, saying(t, aid, recovery.said, 3, "y").raw, c.priv), "another at 3")
+	if n := len(getLog(t, w.router, aid).Conflicting); n != 2 {
+		t.Fatalf("%d conflicts served, want the rotation and the new interaction", n)
+	}
+}
+
+// A sequence number no log reaches is refused, not worked with.
+func TestASequenceNumberNoLogReachesIsRefused(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	aid, icp, a, _ := anIdentity(t)
+	wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+	for _, s := range []string{"80000000", "8000000000000001", "ffffffffffffffff"} {
+		raw := bytes.Replace(saying(t, aid, icp.said, 1, "one").raw, []byte(`"s":"1"`), []byte(`"s":"`+s+`"`), 1)
+		wantStatus(t, postEvent(t, w.router, aid, raw, a.priv), 400, "an event at "+s)
+	}
+}
+
 // Many rotations and interactions arriving together leave one history: one of the
 // rotations is receipted and no other, and the log held verifies from its start.
-// None is answered that the log moved while it was judged: they are judged one
-// at a time.
 func TestRotationsArrivingTogetherLeaveOneReceipted(t *testing.T) {
 	aid, icp, a, b := anIdentity(t)
 	one := saying(t, aid, icp.said, 1, "one")
