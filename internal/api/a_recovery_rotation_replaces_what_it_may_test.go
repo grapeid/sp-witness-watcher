@@ -628,6 +628,30 @@ func TestInteractionsAddedMeanwhileDoNotStopARecovery(t *testing.T) {
 	}
 }
 
+// The recovery and the first interaction reach the same free place at once.
+// Whichever is stored first, the recovery is taken at its first sending: an
+// interaction that takes the place after it was judged is judged against again.
+func TestARecoveryIsTakenThoughAnInteractionTakesItsPlaceFirst(t *testing.T) {
+	w := startWitness(t, t.TempDir())
+	w.srv.lim = newIPLimiter(1<<30, time.Minute)
+	for round := 0; round < 60; round++ {
+		aid, icp, a, b := anIdentity(t)
+		wantStatus(t, postEvent(t, w.router, aid, icp.raw, a.priv), 200, "the inception")
+		one := saying(t, aid, icp.said, 1, "one")
+		rot := made(rotate(t, aid, icp.said, 1, []keyPair{b}, newKeyPair(t)))
+		start, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			<-start
+			postEvent(t, w.router, aid, one.raw, a.priv)
+		}()
+		close(start)
+		w.receiptIn(postEvent(t, w.router, aid, rot.raw, b.priv), rot, "the recovery")
+		<-done
+		w.tipIs(aid, 1, rot.said, "after the recovery")
+	}
+}
+
 // What the digest answer says of a log is all true at one moment: the digest of
 // a branch with its conflicts, or that of the recovered log with none.
 func TestADigestAnswerIsOfOneMoment(t *testing.T) {
