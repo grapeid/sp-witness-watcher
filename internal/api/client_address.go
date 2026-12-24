@@ -89,11 +89,20 @@ func clientIP(r *http.Request) string {
 			if ip := net.ParseIP(hop); ip != nil {
 				return ip.String()
 			}
+			// Kept and answered as it stands only while it is as short as an
+			// address.
+			if len(hop) > maxAddressLength {
+				return host
+			}
 			return hop
 		}
 	}
 	return host
 }
+
+// maxAddressLength is the longest an IPv6 address is written, with room for a
+// zone or a port.
+const maxAddressLength = 64
 
 // clientAddressHeader is the header CLIENT_ADDRESS_HEADER names, or none. The
 // forwarding headers a proxy appends to are refused: their first line is the

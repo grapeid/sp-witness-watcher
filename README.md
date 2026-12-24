@@ -42,7 +42,7 @@ described in its architecture decision records:
 | `GET` | `/public/kel-digest?aid=&seq=` | watcher | Signed digest at a sequence number, with `observed_since` |
 | `POST` | `/public/kel-check` | watcher | Peer cross-check: does your digest match mine? |
 | `POST` | `/enroll` | both | Start witnessing and watching an identity; returns where to send events |
-| `GET` | `/health` | — | Liveness, the roles offered, and the address this caller was counted as |
+| `GET` | `/health` | — | Liveness, the roles offered, and the address this caller was counted by (an IPv6 one by its /64) |
 
 The witness and watcher routes are also served under `/api` (`/api/witness/...`,
 `/api/public/...`, `/api/health`), which is where an Identity Agent addresses
@@ -103,6 +103,29 @@ An answer of `400` or `409` is this witness's judgement of the event. When its
 database could not be read or written, or a recovery was stored while the event
 was judged, it answers `503`, and the event is to be sent again.
 
+### How large a request may be, and how long it may take
+
+| What | Bound | Answer past it |
+|---|---|---|
+| The body of `POST /witness/event` | 1 MiB | `413` |
+| Any other body | 16 KiB | `413` |
+| The request line and headers | 32 KiB | `431` |
+| An identifier (`aid`, `controller_aid`) | 256 characters of base64url | `400` |
+| Sending the headers | 10 seconds | the connection is closed |
+| Sending the whole request | 30 seconds | `408` |
+| Sending the answer, counted from the end of the headers | 90 seconds | nothing more of it is sent |
+| An unused connection | 2 minutes | it is closed |
+
+The body bounds hold for every route, in one place
+(`internal/api/every_request_is_bounded.go`). A body is read as it was sent:
+none is decompressed. An event with 16 owners, 20 new witnesses and
+100 seals is a body of 22 KB, and an event does not grow with the age of its
+identity.
+
+A `408` says nothing about an event: it did not arrive whole, and is to be sent
+again. An error answers with at most 512 bytes of explanation, and a log line
+holds the beginning of a long request target.
+
 ### Repairing events stored before sequence numbers were read as hex
 
 Checked against copies of the three production witness databases on
@@ -159,7 +182,7 @@ signatures are checked against the keys at the end of the log it holds; a
 rotation there, a log held from before witnesses kept the bytes and signatures,
 and a rotation to keys the previous event did not commit to are refused, failing
 closed. A delegated rotation is not checked against its delegator's approval, as
-a delegated inception is not. Write and read paths are rate limited per client IP.
+a delegated inception is not. Write and read paths are rate limited per client address, an IPv6 one by its /64.
 
 `GET /witness/kel/{aid}` serves each held event with its bytes and every signature
 (`cesr_signature`, the first, and `cesr_signatures`), and `conflicting`: a validly

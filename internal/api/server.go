@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -34,7 +33,7 @@ func New(st *store.ServiceStore, id *sign.Identity) *Server {
 
 func (s *Server) Router() chi.Router {
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID, middleware.Logger, middleware.Recoverer)
+	r.Use(middleware.RequestID, logRequests, middleware.Recoverer, boundEveryRequest)
 
 	r.Get("/health", s.handleHealth)
 	// Also under /api, for the same reason the witness routes are: an Identity
@@ -100,8 +99,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		// What this instance actually offers, so an operator and a relying
 		// party read the same answer rather than inferring it from a 404.
 		"roles": RolesFromEnv().Enabled(),
-		// Whom this request was counted as, which is the address the rate
-		// limit is kept by. Behind a proxy it shows whether the forwarding
+		// Whom this request was counted as: the address the rate limit is
+		// kept by, an IPv6 one by its /64. Behind a proxy it shows whether the forwarding
 		// header was believed: a caller told its own address was counted
 		// alone, and one told the proxy's shares a limit with everybody.
 		"caller": clientIP(r),
@@ -185,12 +184,15 @@ func (s *Server) handleWitnessEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req witnessEventRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 	if req.AID == "" {
 		writeErr(w, http.StatusBadRequest, "aid required")
+		return
+	}
+	if !isIdentifier(req.AID) {
+		writeErr(w, http.StatusBadRequest, "aid is not an identifier")
 		return
 	}
 	rawEvent, event, err := req.event()
@@ -429,6 +431,9 @@ func (s *Server) handleWitnessKelTip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	aid := chi.URLParam(r, "aid")
+	if !s.mayAskAbout(w, aid) {
+		return
+	}
 	sn, said, err := s.Store.UnbrokenTip(aid)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -447,6 +452,9 @@ func (s *Server) handleWitnessKel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	aid := chi.URLParam(r, "aid")
+	if !s.mayAskAbout(w, aid) {
+		return
+	}
 	// Each event goes out with the bytes it was published as and the controller's
 	// signature over them, so whoever asks can verify the log for itself rather
 	// than take this service's word for it. A log that cannot be verified cannot
@@ -498,6 +506,9 @@ func (s *Server) handleKelDigest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	aid := r.URL.Query().Get("aid")
+	if aid != "" && !s.mayAskAbout(w, aid) {
+		return
+	}
 	seqStr := r.URL.Query().Get("seq")
 	seq, _ := strconv.Atoi(seqStr)
 	resp := map[string]interface{}{
@@ -568,8 +579,10 @@ func (s *Server) handleKelCheck(w http.ResponseWriter, r *http.Request) {
 		Seq    int    `json:"seq"`
 		Digest string `json:"digest"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid body")
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if !s.mayAskAbout(w, req.AID) {
 		return
 	}
 	seen, err := s.Store.Observation(req.AID, req.Seq)
@@ -598,8 +611,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		AID           string `json:"aid"`
 		ControllerAID string `json:"controller_aid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid body")
+	if !readJSON(w, r, &req) {
 		return
 	}
 	if req.AID == "" {
@@ -609,6 +621,10 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	controller := req.ControllerAID
 	if controller == "" {
 		controller = req.AID
+	}
+	if !isIdentifier(req.AID) || !isIdentifier(controller) {
+		writeErr(w, http.StatusBadRequest, "aid and controller_aid are identifiers")
+		return
 	}
 	if err := s.Store.Enroll(req.AID, controller); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -620,7 +636,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		"witness_url":      witnessEventURL(r),
 		"observed_since":   time.Now().UTC().Format(time.RFC3339),
 	})
-	log.Printf("[enroll] enrolled aid=%s controller=%s", req.AID, controller)
+	log.Printf("[enroll] enrolled aid=%s controller=%s", cut(req.AID, 12), cut(controller, 12))
 }
 
 func jsonOK(w http.ResponseWriter, v interface{}) {
@@ -631,7 +647,7 @@ func jsonOK(w http.ResponseWriter, v interface{}) {
 func writeErr(w http.ResponseWriter, code int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	json.NewEncoder(w).Encode(map[string]string{"error": cut(msg, maxSaid)})
 }
 
 // placeTaken is what an Identity Agent reads as "this witness holds another event
@@ -643,7 +659,7 @@ const placeTaken = "duplicate_sequence"
 func writePlaceTaken(w http.ResponseWriter, reason string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusConflict)
-	json.NewEncoder(w).Encode(map[string]string{"error": placeTaken, "reason": reason})
+	json.NewEncoder(w).Encode(map[string]string{"error": placeTaken, "reason": cut(reason, maxSaid)})
 }
 
 // writeTryAgain answers an event this witness could not judge or store because
@@ -652,12 +668,13 @@ func writePlaceTaken(w http.ResponseWriter, reason string) {
 // Identity Agent takes that as this witness's judgement of the event, and may not
 // send a recovery rotation again.
 func writeTryAgain(w http.ResponseWriter, err error) {
-	log.Printf("[witness] an event was neither judged nor stored: %v", err)
+	log.Printf("[witness] an event was neither judged nor stored: %s", cut(err.Error(), maxSaid))
 	writeErr(w, http.StatusServiceUnavailable, "this witness could not judge or store the event now; send it again")
 }
 
 type ipLimiter struct {
 	mu     sync.Mutex
+	swept  time.Time
 	hits   map[string][]time.Time
 	limit  int
 	window time.Duration
@@ -668,10 +685,20 @@ func newIPLimiter(limit int, window time.Duration) *ipLimiter {
 }
 
 func (l *ipLimiter) allow(ip string) bool {
+	ip = senderOf(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
 	cutoff := now.Add(-l.window)
+	// An address that has asked nothing for a whole window is forgotten.
+	if l.swept.Before(cutoff) {
+		for known, hits := range l.hits {
+			if len(hits) == 0 || !hits[len(hits)-1].After(cutoff) {
+				delete(l.hits, known)
+			}
+		}
+		l.swept = now
+	}
 	prev := l.hits[ip]
 	filt := prev[:0]
 	for _, t := range prev {
@@ -825,7 +852,11 @@ func (s *Server) handleWitnessKelEvent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "a place in the log is a number")
 		return
 	}
-	raw, sig, ok, err := s.Store.EventAt(chi.URLParam(r, "aid"), sn)
+	aid := chi.URLParam(r, "aid")
+	if !s.mayAskAbout(w, aid) {
+		return
+	}
+	raw, sig, ok, err := s.Store.EventAt(aid, sn)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

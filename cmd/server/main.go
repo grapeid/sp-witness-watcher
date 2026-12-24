@@ -2,7 +2,6 @@ package main
 
 import (
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 
@@ -56,7 +55,7 @@ func main() {
 	log.Printf("[sp-witness-watcher] listening on http://%s", addr)
 	log.Printf("[sp-witness-watcher] witness: POST /witness/event GET /witness/kel/{aid}")
 	log.Printf("[sp-witness-watcher] watcher: GET /public/kel-digest POST /enroll")
-	if err := http.ListenAndServe(addr, srv.Router()); err != nil {
+	if err := api.HTTPServer(addr, srv.Router()).ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }
