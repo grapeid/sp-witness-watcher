@@ -491,6 +491,15 @@ func (s *ServiceStore) ServedLog(aid string) ([]ServedEvent, []ConflictingEvent,
 	return out, conflicts, err
 }
 
+// Holds is whether anything a read is answered from is held under aid.
+func (s *ServiceStore) Holds(aid string) (bool, error) {
+	var held bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM kel_events WHERE aid=?)
+		OR EXISTS(SELECT 1 FROM observations WHERE aid=?)
+		OR EXISTS(SELECT 1 FROM conflicting_events WHERE aid=?)`, aid, aid, aid).Scan(&held)
+	return held, err
+}
+
 // Observed is what this service answers about one place of a log.
 type Observed struct {
 	// Held is whether it holds the log through there; Digest is then the rolling

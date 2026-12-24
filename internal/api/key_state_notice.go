@@ -38,11 +38,6 @@ const headerInception = "X-Inception-Event"
 // bound, so anything the core sends is read.
 const maxInceptionHeader = 8 << 10
 
-// maxIdentifierLength bounds the identifier a notice is asked about. A KERI
-// identifier is 44 characters; the bound only stops this witness signing a
-// notice about an arbitrarily long string.
-const maxIdentifierLength = 256
-
 // keyStateSigner signs a reply with this witness's key, as witnessproto asks.
 func (s *Server) keyStateSigner(text string) (string, string, error) {
 	return s.Identity.AID, s.Identity.CESRSignature([]byte(text)), nil
@@ -126,7 +121,7 @@ func (s *Server) handleWitnessKeyState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	aid := chi.URLParam(r, "aid")
-	if aid == "" || len(aid) > maxIdentifierLength {
+	if !isIdentifier(aid) {
 		writeErr(w, http.StatusBadRequest, "not an identifier")
 		return
 	}
