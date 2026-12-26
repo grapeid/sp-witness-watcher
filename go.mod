@@ -5,7 +5,7 @@ go 1.25.0
 require (
 	github.com/LF-Decentralized-Trust-labs/identity-bot/identity-agent-core/witnessproto v0.0.0-20261202024425-b38c4491a75e
 	github.com/go-chi/chi/v5 v5.2.5
-	github.com/grapeid/keri-go v0.5.1-0.20261113011744-edad9b2daf64
+	github.com/grapeid/keri-go v0.5.1-0.20261225160757-2374f66c84dd
 	github.com/grapeid/sp-common v0.0.0-20261031192253-65359a6496f4
 	github.com/zeebo/blake3 v0.2.4
 	modernc.org/sqlite v1.46.1
